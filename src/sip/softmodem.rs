@@ -54,7 +54,7 @@ pub enum Event {
     Failed(String),
     /// The far end's carrier went away.
     CarrierLost,
-    /// Progress to show the person.
+    /// Progress to show the user.
     Status(String),
 }
 
@@ -188,7 +188,14 @@ struct UartRxBits {
     acc: u32,
     count: u32,
     last: u8,
+    /// A modem chip leaves a stop bit out now and then, when its computer's characters come a
+    /// little faster than the line takes them (V.14: at most one in eight characters).
+    may_skip_stop: bool,
+    since_skip: u32,
 }
+
+/// Fewest characters between two left-out stop bits; closer ones mean the framing is lost.
+const SKIP_EVERY: u32 = 8;
 
 impl UartRxBits {
     fn new(fmt: CharFormat) -> Self {
@@ -198,6 +205,15 @@ impl UartRxBits {
             acc: 0,
             count: 0,
             last: 1,
+            may_skip_stop: false,
+            since_skip: SKIP_EVERY,
+        }
+    }
+    /// For the synchronous 1200 bit/s modulation, where left-out stop bits happen.
+    fn synchronous(fmt: CharFormat) -> Self {
+        UartRxBits {
+            may_skip_stop: true,
+            ..Self::new(fmt)
         }
     }
     fn frame_len(&self) -> u32 {
@@ -222,12 +238,20 @@ impl UartRxBits {
         }
         // Stop bit.
         self.active = false;
+        let mask = if self.fmt.data_bits() == 8 { 0xFF } else { 0x7F };
+        let c = (self.acc & mask) as u8;
         if bit == 1 {
-            let mask = if self.fmt.data_bits() == 8 { 0xFF } else { 0x7F };
-            Some((self.acc & mask) as u8)
+            self.since_skip = self.since_skip.saturating_add(1);
+            Some(c)
+        } else if self.may_skip_stop && self.since_skip >= SKIP_EVERY - 1 {
+            // the stop bit was left out: this 0 is already the next character's start bit
+            self.since_skip = 0;
+            self.active = true;
+            self.acc = 0;
+            self.count = 0;
+            Some(c)
         } else {
-            self.last = 0; // framing error: wait for the line to go idle again
-            None
+            None // framing error: wait for the line to go idle again
         }
     }
 }
@@ -569,7 +593,10 @@ enum Tx {
 }
 
 const LEVEL_MIN: f64 = 250.0 * 250.0 / 2.0;
-const AMPLITUDE: f64 = 6000.0;
+/// How loud the modem is (32767 = full scale). On calls to a real Elcotel phone through a SIP
+/// adapter, 600 was too quiet and 12000 so loud that no long data frame arrived whole; this is
+/// about midway.
+const AMPLITUDE: f64 = 2400.0;
 
 pub struct SoftModem {
     originate: bool,
@@ -638,7 +665,7 @@ impl SoftModem {
             fsk_rx: FskRx::new(rx_mark, rx_space, 300.0),
             uart_rx_s: UartRxSamples::new(fmt, RATE / 300.0),
             dpsk_rx: DpskRx::new(rx_c),
-            uart_rx_b: UartRxBits::new(fmt),
+            uart_rx_b: UartRxBits::synchronous(fmt),
             tone_run: 0,
             quiet_run: 0,
             speed: 0,
@@ -848,4 +875,38 @@ pub fn linear_to_ulaw(s: i16) -> u8 {
     }
     let mantissa = (x >> (exp + 3)) & 0x0F;
     !((sign | (exp << 4) | mantissa) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn receive(chars: &[u8], without_stop: &[usize]) -> Vec<u8> {
+        let mut rx = UartRxBits::synchronous(CharFormat::N8);
+        let mut bits = vec![1u8; 10];
+        for (i, c) in chars.iter().enumerate() {
+            bits.push(0);
+            bits.extend((0..8).map(|k| c >> k & 1));
+            if !without_stop.contains(&i) {
+                bits.push(1);
+            }
+        }
+        bits.extend([1; 10]);
+        bits.into_iter().filter_map(|b| rx.push(b)).collect()
+    }
+
+    #[test]
+    fn a_left_out_stop_bit_loses_nothing() {
+        let mut chars: Vec<u8> = (0..60u8).map(|i| i.wrapping_mul(37)).collect();
+        chars[20..40].fill(0); // runs of zeros, as a phone's counters have
+        assert_eq!(receive(&chars, &[]), chars);
+        assert_eq!(receive(&chars, &[0, 8, 25, 33, 50]), chars);
+    }
+
+    #[test]
+    fn a_break_is_not_data() {
+        let mut rx = UartRxBits::synchronous(CharFormat::N8);
+        let n = std::iter::repeat_n(0u8, 400).filter_map(|b| rx.push(b)).count();
+        assert!(n == 0 || n == 1, "{n}");
+    }
 }

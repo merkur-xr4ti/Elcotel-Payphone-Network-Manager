@@ -6,9 +6,21 @@ use crate::model::*;
 use crate::style;
 use eframe::egui::{self, Color32, Vec2};
 
+/// Show a folder in the file manager.
+fn open_folder(dir: &std::path::Path) -> std::io::Result<()> {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program).arg(dir).spawn().map(|_| ())
+}
+
 impl App {
     pub fn open_dial(&mut self, ani: Option<String>) {
-        if self.dial.job.is_none() {
+        if self.dial.job.is_none() && self.dial.queue.is_empty() {
             self.dial.ani = ani.or_else(|| self.active_ani.clone());
             self.dial.result = None;
             if self.dial.selected.is_empty() {
@@ -76,11 +88,15 @@ impl App {
             return;
         }
         let pos = at(self.area, 0.08, 0.02);
-        let busy = self.dial.job.is_some();
+        // waiting to redial counts as busy too
+        // a modem only waiting for a call home steps aside for a call
+        let busy = self.dial.job.as_ref().is_some_and(|j| !(j.home && j.idle)) || !self.dial.queue.is_empty();
+        let waiting_home = self.dial.waiting_home;
+        let mut home_toggle = None;
         let online_secs = self.dial.job.as_ref().map(|j| j.started.elapsed().as_secs_f64());
         let mut ani = self.dial.ani.clone();
         let phone = ani.as_ref().and_then(|a| self.db.phone(a)).cloned();
-        let target = phone.as_ref().map(|p| self.dial_target(p)).unwrap_or_default();
+        let target = phone.as_ref().map(|p| self.db.dial_target(p)).unwrap_or_default();
         let macros: Vec<Macro> = self.db.macros.clone();
         let result = if busy { None } else { self.dial.result.clone() };
         let phone_clock = self
@@ -88,7 +104,12 @@ impl App {
             .last_report
             .as_ref()
             .and_then(|r| r.status.as_ref().map(|s| s.clock.clone()).or(r.clock.clone()));
-        let queued = self.dial.queue.len();
+        let totalizer_unset =
+            result.is_some()
+                && self.dial.last_report.as_ref().is_some_and(|r| {
+                    r.totalizer_set.is_none() && r.status.as_ref().is_some_and(|s| !s.totalizer_is_set())
+                });
+        let queued = self.dial.queue.len().saturating_sub(self.dial.job.is_none() as usize);
         let conn_label = self.db.settings.connection.label();
         let mut go = false;
         let mut cancel = false;
@@ -96,6 +117,9 @@ impl App {
         let mut done = false;
         let mut modem = false;
         let mut apply_macro = None;
+        let mut open_logs = false;
+        let totalizer_before = phone.as_ref().and_then(|p| p.new_totalizer);
+        let mut new_totalizer = totalizer_before;
         let d = &mut self.dial;
         let db = &self.db;
         let close = style::child_window(ctx, "dial", "Dial Payphone", self.area, pos, 680.0, |ui| {
@@ -139,7 +163,14 @@ impl App {
                                 ui.set_width(220.0);
                                 for c in COMMANDS {
                                     let mut on = d.selected.iter().any(|x| x == c);
-                                    if ui.add_enabled(!busy, egui::Checkbox::new(&mut on, *c)).changed() {
+                                    let works = command_works(c);
+                                    let mut label = egui::RichText::new(*c);
+                                    if !works {
+                                        label = label.strikethrough().color(egui::Color32::from_gray(110));
+                                    }
+                                    let r = ui.add_enabled(!busy, egui::Checkbox::new(&mut on, label));
+                                    let r = if works { r } else { r.on_hover_text(NOT_WORKING_NOTE) };
+                                    if r.changed() {
                                         if on {
                                             d.selected.push(c.to_string());
                                         } else {
@@ -161,6 +192,24 @@ impl App {
                         });
                     });
                     ui.add_space(4.0);
+                    if d.selected.iter().any(|c| c == "Set Totalizer") {
+                        ui.horizontal(|ui| {
+                            ui.label("Set totalizer to $");
+                            let mut v = new_totalizer.unwrap_or(0.0);
+                            let w = egui::DragValue::new(&mut v)
+                                .range(0.0..=crate::link::TOTALIZER_LIMIT)
+                                .speed(0.05)
+                                .fixed_decimals(2);
+                            if ui
+                                .add_enabled(!busy && phone.is_some(), w)
+                                .on_hover_text("Click to type the amount. The phone counts in nickels.")
+                                .changed()
+                                || new_totalizer.is_none()
+                            {
+                                new_totalizer = Some((v / 0.05).round() * 0.05);
+                            }
+                        });
+                    }
                     let can = ani.is_some() && !busy && !d.selected.is_empty();
                     if ui.add_enabled(can, egui::Button::new("Dial Phone && Execute Commands".replace("&&", "&")).min_size(Vec2::new(240.0, 30.0))).clicked() {
                         go = true;
@@ -169,6 +218,29 @@ impl App {
                         && ui.add(egui::Button::new("Cancel Call").min_size(Vec2::new(240.0, 26.0))).clicked()
                     {
                         cancel = true;
+                    }
+                    let (label, tip) = if waiting_home {
+                        (
+                            "Stop Waiting for Calls Home",
+                            "The modem stops answering. A phone that calls home now gets no answer and tries again later.",
+                        )
+                    } else {
+                        (
+                            "Wait for Calls Home",
+                            "The modem answers when the line rings: a phone calling home says its station id, \
+                             the program logs on with that phone's password, reads its alarms, cashbox and call \
+                             counts, and saves them under that phone. Calls you place still go out; waiting goes \
+                             on after them. The built-in SIP modem registers the SIP account while it waits, so \
+                             calls to the account's number ring here (Set Call Home gives the phones a number to \
+                             call).",
+                        )
+                    };
+                    if ui
+                        .add(egui::Button::new(label).min_size(Vec2::new(240.0, 26.0)))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        home_toggle = Some(!waiting_home);
                     }
                     ui.horizontal(|ui| {
                         ui.label("Send command (hex):");
@@ -186,6 +258,7 @@ impl App {
                         if style::btn_enabled(ui, !busy, "Modem Settings") {
                             modem = true;
                         }
+
                         if style::btn_enabled(ui, !busy, "Close") {
                             done = true;
                         }
@@ -206,6 +279,13 @@ impl App {
                                 }
                             });
                         });
+                        if ui
+                            .small_button("Open Call Logs")
+                            .on_hover_text("The folder with the saved log of every call")
+                            .clicked()
+                        {
+                            open_logs = true;
+                        }
                         if let Some(s) = online_secs {
                             ui.label(format!("On Line: {:.1} mins", s / 60.0));
                         }
@@ -273,7 +353,13 @@ impl App {
                                 ui.label(money(p.last_collected));
                                 ui.end_row();
                                 ui.label("Totalizer $");
-                                ui.label(money(p.totalizer));
+                                if totalizer_unset {
+                                    ui.label("never set").on_hover_text(
+                                        "The phone's totalizer holds a random value. Tick \"Set Totalizer\" to give it a starting amount.",
+                                    );
+                                } else {
+                                    ui.label(money(p.totalizer));
+                                }
                                 ui.end_row();
                             });
                         });
@@ -281,6 +367,18 @@ impl App {
                 });
             });
         });
+        if new_totalizer != totalizer_before && ani == self.dial.ani {
+            if let Some(p) = ani.as_ref().and_then(|a| self.db.phone_mut(a)) {
+                p.new_totalizer = new_totalizer;
+            }
+        }
+        if open_logs {
+            let dir = Db::call_log_dir();
+            let opened = std::fs::create_dir_all(&dir).and_then(|_| open_folder(&dir));
+            if let Err(e) = opened {
+                self.message(format!("Couldn't open {}: {e}", dir.display()));
+            }
+        }
         if let Some(cmds) = apply_macro {
             for c in cmds {
                 if !self.dial.selected.contains(&c) {
@@ -308,6 +406,9 @@ impl App {
         }
         if cancel {
             self.cancel_calls();
+        }
+        if let Some(on) = home_toggle {
+            self.wait_for_calls_home(on);
         }
         if modem {
             self.cfg.settings = self.db.settings.clone();

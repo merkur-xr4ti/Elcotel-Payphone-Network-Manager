@@ -111,6 +111,10 @@ pub struct DialState {
     /// Raw command byte (hex) to send, for trying commands.
     pub raw_cmd: String,
     pub last_report: Option<crate::link::Report>,
+    /// When the next call may start: the line (and a SIP provider) gets a rest between calls.
+    pub next_call_at: Option<std::time::Instant>,
+    /// Keep the modem waiting for phones that call home, whenever it isn't placing a call.
+    pub waiting_home: bool,
 }
 
 pub struct QueuedCall {
@@ -118,15 +122,30 @@ pub struct QueuedCall {
     pub commands: Vec<String>,
     pub raw: Option<u8>,
     pub source: String,
+    /// How many times this call has failed and been dialed again.
+    pub redials: u32,
+    /// How many times it found the line busy (those don't count as redials).
+    pub busy: u32,
 }
 
 pub struct CallJob {
     pub ani: String,
     pub commands: Vec<String>,
+    pub raw: Option<u8>,
     pub source: String,
+    pub redials: u32,
+    pub busy: u32,
+    /// Everything this call logged, for its file.
+    pub log: Vec<String>,
     pub rx: std::sync::mpsc::Receiver<crate::link::LinkEvent>,
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub started: std::time::Instant,
+    /// This job answers a call home (it doesn't dial); `ani` is filled in once the phone says
+    /// who it is.
+    pub home: bool,
+    /// A call-home job still waiting for the line to ring: a call put in line stops it, and
+    /// waiting starts again after.
+    pub idle: bool,
 }
 
 /// The modem test in Modem settings.
@@ -220,4 +239,6 @@ pub struct ConfigState {
     pub ports: Vec<String>,
     /// Command codes being edited, as hex text (blank = not known).
     pub code_text: Vec<String>,
+    /// What saving a voice chip image's prompts as WAV files did.
+    pub voice_msg: String,
 }

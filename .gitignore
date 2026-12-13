@@ -1,0 +1,5 @@
+/target
+/shots
+*.pdb
+.DS_Store
+Thumbs.db

@@ -145,7 +145,7 @@ pub fn caption(ui: &mut egui::Ui, title: &str, closable: bool) -> bool {
 }
 
 /// A child window inside the main workspace, styled like the original's MDI forms.
-/// Returns true when the person closed it with the caption's close box.
+/// Returns true when the user closed it with the caption's close box.
 pub fn child_window(
     ctx: &egui::Context,
     id: &str,
@@ -291,13 +291,22 @@ pub fn list_box<K: PartialEq + Clone>(
                         x += 8.0;
                         text = rest;
                     }
-                    p.text(
+                    let works = crate::model::command_works(text);
+                    let fg = if works || sel { fg } else { Color32::from_gray(110) };
+                    let tr = p.text(
                         egui::pos2(x, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         text,
                         font.clone(),
                         fg,
                     );
+                    let r = if works {
+                        r
+                    } else {
+                        // a command that doesn't work yet: crossed out
+                        p.hline(tr.x_range(), tr.center().y, egui::Stroke::new(1.0_f32, fg));
+                        r.on_hover_text(crate::model::NOT_WORKING_NOTE)
+                    };
                     if r.clicked() {
                         *selected = Some(k.clone());
                     }

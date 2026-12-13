@@ -140,6 +140,18 @@ impl App {
                             let f = app.db.config_files[0].clone();
                             app.cfg.file_edit = Some((f.clone(), f.name));
                         }
+                        "program" => {
+                            app.open_files("Program");
+                            if let Some(f) = app.db.config_files.iter().find(|f| f.kind == "Program").cloned() {
+                                app.cfg.file_edit = Some((f.clone(), f.name));
+                            }
+                        }
+                        "speed" => {
+                            app.open_files("Speed Dial");
+                            if let Some(f) = app.db.config_files.iter().find(|f| f.kind == "Speed Dial").cloned() {
+                                app.cfg.file_edit = Some((f.clone(), f.name));
+                            }
+                        }
                         "commission" => {
                             app.biz.comm_chosen = app.db.contracts.iter().map(|c| c.id).collect();
                             app.w.commission = true;
@@ -266,6 +278,10 @@ impl App {
                 ui.separator();
                 if ui.button("Voice Files").clicked() {
                     self.open_files("Voice");
+                    ui.close_menu();
+                }
+                if ui.button("Program Files (firmware updates)").clicked() {
+                    self.open_files("Program");
                     ui.close_menu();
                 }
                 if ui.button("Account Codes").clicked() {
@@ -632,7 +648,8 @@ impl App {
                     ui.add_space(2.0);
                     ui.label(
                         "Its communication with payphones was tested against an emulated Elcotel Series 5 \
-                     payphone running the phone's own firmware, not against every real phone. \
+                     payphone running the phone's own firmware, and reading was also tried on one real \
+                     Series 5. It was not tested against every real phone. \
                      Use it with care on phones in service.",
                     );
                     ui.add_space(2.0);

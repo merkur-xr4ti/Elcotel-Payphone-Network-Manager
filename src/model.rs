@@ -8,7 +8,7 @@ use std::path::PathBuf;
 /// and the download command that sends them.
 pub const FILE_KINDS: &[(&str, &str, &str, &str)] = &[
     ("Rates", "NPA-NXX / Band", "Initial / Additional", "Download Rates"),
-    ("Speed Dial", "Key", "Number", "Download Speed Dial"),
+    ("Speed Dial", "Code (*20-*69)", "Number", "Download Speed Dial"),
     (
         "Priority Parsing",
         "Dial Pattern",
@@ -17,8 +17,14 @@ pub const FILE_KINDS: &[(&str, &str, &str, &str)] = &[
     ),
     ("Messages", "Message #", "Text", "Download Messages"),
     ("Rep/Cards", "Key / Card Range", "Number / Accept", "Download Rep/Cards"),
-    ("Registers & Options", "Register", "Value", "Download Program"),
+    (
+        "Registers & Options",
+        "Register",
+        "Value",
+        "Download Registers & Options",
+    ),
     ("Voice", "Prompt", "Recording", "Download Voice"),
+    ("Program", "Detail", "Value", "Download Program"),
 ];
 
 pub fn file_kind_for_command(cmd: &str) -> Option<&'static str> {
@@ -32,7 +38,9 @@ pub struct ConfigFile {
     pub name: String,
     pub description: String,
     pub rows: Vec<(String, String)>,
-    /// For rate files: the real .R94 file sent to the phone over the modem.
+    /// The real file sent to the phone over the modem: a .R94 rate file, a .S94 speed-dial
+    /// file (when blank, speed dials are built from `rows`), a program (firmware) file or a
+    /// PNM voice file.
     pub binary_path: String,
 }
 
@@ -55,9 +63,11 @@ pub const COMMANDS: &[&str] = &[
     "Get Software Versions",
     "Set Date/Time",
     "Set Totalizer",
+    "Set Call Home",
     "Download Rates",
     "Download Speed Dial",
     "Download Priority Parsing",
+    "Download Registers & Options",
     "Download Program",
     "Download Voice",
     "Download Messages",
@@ -67,15 +77,103 @@ pub const COMMANDS: &[&str] = &[
     "Store Settings in EEPROM",
 ];
 
+/// Commands that don't send anything yet: the phone's format for these files isn't known.
+/// They are shown struck through wherever commands are picked.
+pub const NOT_WORKING: &[&str] = &[
+    "Download Priority Parsing",
+    "Download Registers & Options",
+    "Download Messages",
+    "Download Rep/Cards",
+];
+
+pub const NOT_WORKING_NOTE: &str = "Doesn't work yet: the phone's format for this file isn't known, so nothing is sent";
+
+pub fn command_works(c: &str) -> bool {
+    !NOT_WORKING.contains(&c)
+}
+
+/// Elcotel Series 5 alarm numbers and names (from the LP firmware manual). The phone's status
+/// reply carries one byte per alarm number; the firmware keeps them at F356 + number.
+pub fn alarm_name(n: u8) -> &'static str {
+    match n {
+        1 => "SMDR buffer damaged",
+        2 => "Handset (sound on the line at hang-up)",
+        3 => "Cash vault / bypass code keyed",
+        4 => "Program running from ROM",
+        5 => "Rate RAM reload (rates and options reloaded from EEPROM)",
+        6 => "Cash box trigger (over the options' limit)",
+        7 => "Cash box full",
+        8 => "Inactivity (no completed call for the set hours)",
+        9 => "Coin jam / walk away",
+        10 => "Bad rates (factory options restored)",
+        11 => "Call counts cleared",
+        12 => "Change in master block (options changed)",
+        13 => "Entry into telemetry mode",
+        14 => "Bad downloaded program",
+        15 => "SMDR buffer 80% full",
+        16 => "SMDR buffer 100% full",
+        17 => "Bad registers and options",
+        18 => "Force call home",
+        19 => "Validation system",
+        20 => "Billing records buffer 100% full",
+        21 => "Clock",
+        28 => "Low battery",
+        23 | 27 | 30 => "Raised by the firmware, not in Elcotel's alarm table",
+        _ => "Unlisted alarm",
+    }
+}
+
+/// What makes the firmware raise each alarm, as traced in the stock firmware (PCM 05.04.04)
+/// in an emulator. `None` where the trigger hasn't been traced.
+pub fn alarm_trigger(n: u8) -> Option<&'static str> {
+    Some(match n {
+        2 => "The line-energy detector heard sound on the line at two hang-ups in a row (handset or cord fault).",
+        3 => "Someone keyed # followed by the phone's 3-digit cash vault code.",
+        4 => "Every start-up; harmless on its own.",
+        5 => "The phone reloaded its rates and options from its EEPROM.",
+        6 => "The cash box passed the limit set in the phone's options.",
+        7 => "The cash box passed $170.",
+        8 => "No completed call for the number of hours set in the phone's options.",
+        9 => "The coin jam / walk-away countdown in the phone's options ran out.",
+        10 => "The rates were bad, so the phone went back to its factory options.",
+        11 => "The call counts were cleared.",
+        12 => "The phone's options no longer match their checksum: they were changed.",
+        13 => "The phone entered telemetry mode.",
+        14 => "A downloaded program failed the phone's start-up check (its ELCOTEL mark, checksum or version), so the phone runs from its EPROM. Send the program again, or a mended one.",
+        15 => "The call records (SMDR) reached the 80% limit.",
+        16 => "The call records (SMDR) reached the 100% limit.",
+        17 => "The registers and options failed their check at start-up.",
+        18 => "A call home was forced.",
+        20 => "100 or more billing records are waiting.",
+        21 => "The phone's clock failed its check.",
+        28 => "The battery check found the battery low.",
+        _ => return None,
+    })
+}
+
+/// The alarm number from text written by `alarm_text` ("Alarm 7: ...").
+pub fn alarm_number(text: &str) -> Option<u8> {
+    text.strip_prefix("Alarm ")?.split(':').next()?.trim().parse().ok()
+}
+
+/// Alarm 4 is raised at every start-up; PNM Plus leaves it out of the alarms it shows.
+pub const STARTUP_ALARM: u8 = 4;
+
+/// How an alarm reported by the phone is written in the alarm list.
+pub fn alarm_text(n: u8) -> String {
+    format!("Alarm {n}: {}", alarm_name(n))
+}
+
+/// Alarms used for the sample data.
 pub const ALARM_TYPES: &[&str] = &[
-    "Coin box full",
-    "Handset tampered",
-    "Coin jam",
-    "Line voltage low",
-    "Keypad failure",
-    "Door opened",
-    "Memory checksum error",
-    "Card reader fault",
+    "Alarm 2: Handset",
+    "Alarm 3: Cash vault / bypass code",
+    "Alarm 7: Cash box full",
+    "Alarm 8: Inactivity (no completed call for the set hours)",
+    "Alarm 9: Coin jam / walk away",
+    "Alarm 15: SMDR buffer 80% full",
+    "Alarm 21: Clock",
+    "Alarm 28: Low battery",
 ];
 
 pub const TIME_ZONES: &[&str] = &["Eastern", "Central", "Mountain", "Pacific", "Alaska", "Hawaii"];
@@ -171,6 +269,8 @@ pub struct Phone {
     pub file_dates: BTreeMap<String, String>,
     /// What the modem dials for this phone (a number or a sip: address); blank = site prefix + ANI.
     pub dial_target: String,
+    /// The amount "Set Totalizer" puts in the phone (PNM's NewTotalizerAmt); gone once it's set.
+    pub new_totalizer: Option<f64>,
     /// The phone data block last read over the modem (hex) and when.
     pub ram_block: String,
     pub ram_block_time: String,
@@ -407,6 +507,19 @@ pub struct Settings {
     pub sip_port: u16,
     pub sip_user: String,
     pub sip_password: String,
+    /// Have the phone set its clock from this computer's time at every logon, as PNM Plus
+    /// does (bit 0 of the byte after the ANI in the password message).
+    pub clock_at_logon: bool,
+    /// How many more times to dial when a call fails on the line (0 = never).
+    pub redial_tries: u32,
+    /// Seconds to leave between calls: a random wait between these two.
+    pub redial_min: u32,
+    pub redial_max: u32,
+    /// The number the phones call home to (sent by the Set Call Home command): the number of
+    /// the line, or the SIP account, that waits for calls home.
+    pub call_home_number: String,
+    /// The alarms that make a phone call home (blank = `link::DEFAULT_CALL_HOME_ALARMS`).
+    pub call_home_alarms: String,
 }
 
 impl Default for Settings {
@@ -432,6 +545,12 @@ impl Default for Settings {
             sip_port: 5060,
             sip_user: String::new(),
             sip_password: String::new(),
+            clock_at_logon: true,
+            redial_tries: 5,
+            redial_min: 6,
+            redial_max: 16,
+            call_home_number: String::new(),
+            call_home_alarms: String::new(),
         }
     }
 }
@@ -509,6 +628,11 @@ impl Db {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         base.join("PayphoneManager").join("database.json")
+    }
+
+    /// Where the log of each call is kept.
+    pub fn call_log_dir() -> PathBuf {
+        Db::path().with_file_name("call-logs")
     }
 
     /// The database location for display, without the user's own folder name.
@@ -1017,7 +1141,7 @@ impl Db {
                 kind: "Speed Dial".into(),
                 name: "STANDARD".into(),
                 description: "Repair and taxi".into(),
-                rows: vec![r("1", "800-555-0100 Repair"), r("2", "217-555-0123 Taxi")],
+                rows: vec![r("20", "18005550100"), r("21", "2175550123")],
                 ..Default::default()
             },
             ConfigFile {
@@ -1061,6 +1185,12 @@ impl Db {
                 name: "ENGLISH".into(),
                 description: "Standard prompts".into(),
                 rows: vec![r("Deposit", "Please deposit 50 cents")],
+                ..Default::default()
+            },
+            ConfigFile {
+                kind: "Program".into(),
+                name: "PCM0504".into(),
+                description: "Series 5 program update (attach the file)".into(),
                 ..Default::default()
             },
         ];
@@ -1120,9 +1250,9 @@ impl Db {
         }
         // guarantee some open alarms for the status screen
         for (ani, what) in [
-            (&anis[1], "Coin box full"),
-            (&anis[4], "Handset tampered"),
-            (&anis[6], "Line voltage low"),
+            (&anis[1], "Alarm 7: Cash box full"),
+            (&anis[4], "Alarm 2: Handset"),
+            (&anis[6], "Alarm 28: Low battery"),
         ] {
             if db.open_alarms(ani) == 0 {
                 let id = db.new_id();

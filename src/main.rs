@@ -13,6 +13,7 @@ mod service;
 mod sip;
 mod state;
 mod style;
+mod voice;
 
 use eframe::egui;
 
@@ -20,6 +21,24 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--call") {
         std::process::exit(link::cli_call(&args[i + 1..]));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--call-phone") {
+        std::process::exit(link::cli_call_phone(&args[i + 1..]));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--answer") {
+        std::process::exit(link::cli_answer(&args[i + 1..]));
+    }
+    if args.iter().any(|a| a == "--test-sip") {
+        let s = model::Db::load_or_sample().settings;
+        let r = calls::sip_account(&s).and_then(|c| sip::check_account(&c));
+        println!("{}", r.as_ref().unwrap_or_else(|e| e));
+        std::process::exit(r.is_err() as i32);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--program-info") {
+        std::process::exit(link::cli_program_info(&args[i + 1..]));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--voice-rom") {
+        std::process::exit(voice::cli_voice_rom(&args[i + 1..]));
     }
     let mut shot: Option<std::path::PathBuf> = None;
     let mut i = 1;

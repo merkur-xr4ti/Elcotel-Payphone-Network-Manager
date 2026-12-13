@@ -7,16 +7,21 @@
 //! and reports `CONNECT 1200`, `BUSY` or `NO CARRIER`. In a call, bytes pass straight through
 //! until `+++` brings it back to commands.
 //!
-//! Only outgoing calls are supported. The provider must accept calls from the account without
-//! a registration (most do; they challenge each INVITE with a digest instead).
+//! Outgoing calls need no registration (most providers challenge each INVITE with a digest
+//! instead). To take calls (a payphone calling home), start it with `SipModem::listen`: it then
+//! registers with the server and keeps the registration fresh, says `RING` while a call rings,
+//! and `ATA` answers it (see `inbound`).
 //!
 //! Taken from the Telelink Rewritten project (src/sip). Changes for the payphone manager:
 //! characters are 8N1 by default (the Elcotel phone ignores a 7E1 logon), the account is the
 //! one typed into this program's Modem Settings, and call progress is reported as "SIP: ..."
 //! lines. Nothing is read from other programs.
 
+mod inbound;
 pub mod msg;
 pub mod softmodem;
+
+use inbound::{Answered, Line, Ringing, RING_EVERY};
 
 use msg::{
     build_response, build_sdp, new_branch, param, parse_sdp, random_hex, tag_of, uri_of, Challenge, RequestSpec, SipMsg,
@@ -61,14 +66,37 @@ struct Shared {
 /// The modem as the rest of the program sees it: write bytes, read bytes (carrier loss arrives as "NO CARRIER").
 pub struct SipModem {
     sh: Arc<Mutex<Shared>>,
+    /// The modem's thread, waited for when it closes so a call is hung up and the
+    /// registration taken back before the program moves on (or quits).
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SipModem {
+    /// A modem for placing calls.
     pub fn start(cfg: SipConfig) -> SipModem {
+        Self::begin(cfg, false)
+    }
+    /// A modem that also takes calls: it registers with the SIP server until it's dropped.
+    pub fn listen(cfg: SipConfig) -> SipModem {
+        Self::begin(cfg, true)
+    }
+    fn begin(cfg: SipConfig, listen: bool) -> SipModem {
         let sh = Arc::new(Mutex::new(Shared::default()));
         let s2 = sh.clone();
-        std::thread::spawn(move || Hayes::new(cfg, s2).run());
-        SipModem { sh }
+        let thread = std::thread::spawn(move || {
+            let mut h = Hayes::new(cfg, s2);
+            if listen {
+                match Line::open(&h.cfg) {
+                    Ok(l) => h.line = Some(l),
+                    Err(e) => h.say(&format!("SIP: can't take calls: {e}")),
+                }
+            }
+            h.run()
+        });
+        SipModem {
+            sh,
+            thread: Some(thread),
+        }
     }
     pub fn write(&self, b: &[u8]) {
         self.sh.lock().unwrap().input.extend_from_slice(b);
@@ -81,6 +109,9 @@ impl SipModem {
 impl Drop for SipModem {
     fn drop(&mut self) {
         self.sh.lock().unwrap().stop = true;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -89,13 +120,21 @@ impl Drop for SipModem {
 struct Hayes {
     cfg: SipConfig,
     sh: Arc<Mutex<Shared>>,
-    line: Vec<u8>,
+    input_line: Vec<u8>,
     /// S7: seconds to wait for the call to connect.
     s7: u64,
     /// S37: 5 = 1200 bit/s, 3 = 300 bit/s (as ATS37=5 / ATS37=3 pick).
     speed: Speed,
     data_mode: bool,
     call: Option<Call>,
+    /// The registration, when taking calls.
+    line: Option<Line>,
+    /// A call ringing here, not answered yet.
+    ringing: Option<Ringing>,
+    /// S0: answer by itself after this many rings (0 = only on ATA).
+    s0: u32,
+    /// Notes that came during a call, said when the program talks to the modem again.
+    held: Vec<String>,
 }
 
 impl Hayes {
@@ -103,12 +142,150 @@ impl Hayes {
         Hayes {
             cfg,
             sh,
-            line: Vec::new(),
+            input_line: Vec::new(),
             s7: 60,
             speed: Speed::Auto,
             data_mode: false,
             call: None,
+            line: None,
+            ringing: None,
+            s0: 0,
+            held: Vec::new(),
         }
+    }
+
+    /// A "SIP: ..." note now, or after the call if the program is talking to the phone.
+    fn note(&mut self, text: String) {
+        if self.data_mode {
+            self.held.push(text);
+        } else {
+            for h in std::mem::take(&mut self.held) {
+                self.say(&format!("SIP: {h}"));
+            }
+            self.say(&format!("SIP: {text}"));
+        }
+    }
+
+    /// The registration and calls coming in.
+    fn poll_line(&mut self) {
+        let Some(line) = self.line.as_mut() else { return };
+        let msgs = line.poll();
+        let notes = std::mem::take(&mut line.notes);
+        for n in notes {
+            self.note(n);
+        }
+        for m in msgs {
+            self.on_line_msg(m);
+        }
+        if let (Some(r), Some(_)) = (self.ringing.as_mut(), self.line.as_ref()) {
+            if Instant::now() >= r.next_ring {
+                r.next_ring += RING_EVERY;
+                r.rings += 1;
+                let answer_now = self.s0 > 0 && r.rings > self.s0;
+                if answer_now {
+                    self.answer();
+                } else {
+                    self.say("RING");
+                }
+            }
+        }
+    }
+
+    fn on_line_msg(&mut self, m: SipMsg) {
+        let Some(line) = self.line.as_ref() else { return };
+        if let Some(call) = self.call.as_mut() {
+            if m.call_id() == call.invite.call_id {
+                if let Err(result) = call.on_sip(&m) {
+                    self.call_over(&result);
+                }
+                return;
+            }
+        }
+        if !m.is_request() {
+            return;
+        }
+        let method = m.method();
+        let same_ringing = self.ringing.as_ref().is_some_and(|r| r.invite.call_id() == m.call_id());
+        match method.as_str() {
+            "INVITE" => {
+                if same_ringing {
+                    if let Some(r) = &self.ringing {
+                        r.ring_again(line);
+                    }
+                } else if self.call.is_some() || self.ringing.is_some() {
+                    let busy = build_response(&m, 486, "Busy Here", Some(&random_hex(10)), &[], None, &[]);
+                    let _ = line.sock.send(&busy);
+                    let who = inbound::caller_of(&m);
+                    self.note(format!(
+                        "a call from {who} came while the line was busy; turned it away"
+                    ));
+                } else {
+                    let r = Ringing::start(line, m);
+                    let who = r.caller.clone();
+                    self.ringing = Some(r);
+                    self.note(format!("incoming call from {who}"));
+                }
+            }
+            "CANCEL" => {
+                let ok = build_response(&m, 200, "OK", None, &[], None, &[]);
+                let _ = line.sock.send(&ok);
+                if same_ringing {
+                    if let Some(r) = self.ringing.take() {
+                        r.refuse(line, 487, "Request Terminated");
+                        self.note(format!(
+                            "the call from {} stopped ringing before it was answered",
+                            r.caller
+                        ));
+                    }
+                }
+            }
+            "ACK" => {}
+            "BYE" => {
+                let r = build_response(&m, 481, "Call/Transaction Does Not Exist", None, &[], None, &[]);
+                let _ = line.sock.send(&r);
+            }
+            "OPTIONS" | "NOTIFY" => {
+                let ok = build_response(&m, 200, "OK", None, &[("Allow", msg::ALLOW.to_string())], None, &[]);
+                let _ = line.sock.send(&ok);
+            }
+            _ => {
+                let r = build_response(&m, 501, "Not Implemented", None, &[], None, &[]);
+                let _ = line.sock.send(&r);
+            }
+        }
+    }
+
+    /// ATA: pick up the ringing call.
+    fn answer(&mut self) {
+        let (Some(r), Some(line)) = (self.ringing.take(), self.line.as_ref()) else {
+            return self.say("NO CARRIER");
+        };
+        match Call::answer(&self.cfg, line, &r, self.speed) {
+            Ok(c) => self.call = Some(c),
+            Err((code, why)) => {
+                r.refuse(
+                    line,
+                    code,
+                    if code == 488 {
+                        "Not Acceptable Here"
+                    } else {
+                        "Server Internal Error"
+                    },
+                );
+                self.note(format!("couldn't answer: {why}"));
+                self.say("NO CARRIER");
+            }
+        }
+    }
+
+    /// The call ended (`result` is NO CARRIER or the like).
+    fn call_over(&mut self, result: &str) {
+        let notes = self.call.take().map(|c| c.notes).unwrap_or_default();
+        self.data_mode = false;
+        for n in notes {
+            self.note(n);
+        }
+        self.say(result);
     }
 
     fn say(&self, text: &str) {
@@ -127,11 +304,15 @@ impl Hayes {
             };
             if stop {
                 self.hang_up();
+                if let Some(l) = self.line.as_mut() {
+                    l.close();
+                }
                 return;
             }
             if !input.is_empty() {
                 self.take_input(&input);
             }
+            self.poll_line();
             if let Some(call) = self.call.as_mut() {
                 match call.poll() {
                     Ok(Some(Event::Connected(speed))) => {
@@ -139,14 +320,7 @@ impl Hayes {
                         self.say(&format!("CONNECT {speed}"));
                     }
                     Ok(Some(_)) | Ok(None) => {}
-                    Err(result) => {
-                        let notes = self.call.take().map(|c| c.notes).unwrap_or_default();
-                        self.data_mode = false;
-                        for n in notes {
-                            self.say(&format!("SIP: {n}"));
-                        }
-                        self.say(&result);
-                    }
+                    Err(result) => self.call_over(&result),
                 }
                 if !self.data_mode {
                     let notes = self
@@ -160,7 +334,8 @@ impl Hayes {
                 }
                 if let Some(call) = self.call.as_mut() {
                     let got = std::mem::take(&mut call.received);
-                    if !got.is_empty() {
+                    // after +++ the program is talking to the modem, not the phone
+                    if !got.is_empty() && self.data_mode {
                         self.sh.lock().unwrap().output.extend(got);
                     }
                 }
@@ -183,8 +358,10 @@ impl Hayes {
         for &b in input {
             match b {
                 b'\r' | b'\n' => {
-                    let raw = String::from_utf8_lossy(&std::mem::take(&mut self.line))
+                    // (a "+++" sent just as the call ended comes before the next command)
+                    let raw = String::from_utf8_lossy(&std::mem::take(&mut self.input_line))
                         .trim()
+                        .trim_start_matches('+')
                         .to_string();
                     let line = raw.to_ascii_uppercase();
                     if line.starts_with("ATD") {
@@ -204,9 +381,9 @@ impl Hayes {
                     }
                 }
                 8 => {
-                    self.line.pop();
+                    self.input_line.pop();
                 }
-                _ => self.line.push(b),
+                _ => self.input_line.push(b),
             }
         }
     }
@@ -237,6 +414,7 @@ impl Hayes {
                         .to_string();
                     return self.dial(target.trim());
                 }
+                'A' => return self.answer(),
                 'H' => {
                     self.hang_up();
                     i = number(i).1;
@@ -262,6 +440,7 @@ impl Hayes {
                         let (v, j) = number(i + 1);
                         i = j;
                         match reg {
+                            0 => self.s0 = v,
                             7 => self.s7 = v.clamp(5, 255) as u64,
                             37 => self.speed = if v <= 3 { Speed::B300 } else { Speed::B1200 },
                             _ => {}
@@ -295,8 +474,15 @@ impl Hayes {
     }
 
     fn hang_up(&mut self) {
+        if let (Some(r), Some(line)) = (self.ringing.take(), self.line.as_ref()) {
+            // on hook while it rings: the caller hears busy
+            r.refuse(line, 486, "Busy Here");
+        }
         if let Some(mut c) = self.call.take() {
             c.end();
+            for n in std::mem::take(&mut c.notes) {
+                self.say(&format!("SIP: {n}"));
+            }
         }
         self.data_mode = false;
     }
@@ -312,10 +498,118 @@ enum CallState {
     Up,
 }
 
+/// Puts the far end's audio packets back in order. A modem signal can't skip 20 ms: the bytes
+/// in a lost packet are gone either way, but leaving the gap out would also shift everything
+/// after it, so a packet that never comes is replaced by a repeat of the one before it.
+#[derive(Default)]
+struct AudioIn {
+    ssrc: u32,
+    next: Option<u16>,
+    /// Packets that came early, waiting for the one before them.
+    held: Vec<(u16, Vec<i16>)>,
+    last: Vec<i16>,
+    got: u32,
+    lost: u32,
+    late: u32,
+}
+
+/// Packets to hold back (20 ms each) before giving up on a missing one.
+const REORDER_DEPTH: usize = 3;
+
+impl AudioIn {
+    /// Take one packet; returns the audio that is now ready, in order.
+    fn take(&mut self, ssrc: u32, seq: u16, samples: Vec<i16>) -> Vec<i16> {
+        self.got += 1;
+        let ahead = self.next.map(|n| seq.wrapping_sub(n) as i16).unwrap_or(0);
+        if self.next.is_none() || ssrc != self.ssrc || !(-50..=50).contains(&ahead) {
+            // the first packet, or the far end started a new stream
+            self.ssrc = ssrc;
+            self.next = Some(seq);
+            self.held.clear();
+        } else if ahead < 0 || self.held.iter().any(|h| h.0 == seq) {
+            self.late += 1;
+            return Vec::new();
+        }
+        self.held.push((seq, samples));
+        let mut out = Vec::new();
+        while let Some(want) = self.next {
+            if let Some(p) = self.held.iter().position(|h| h.0 == want) {
+                let (_, s) = self.held.swap_remove(p);
+                out.extend_from_slice(&s);
+                self.last = s;
+            } else if self.held.len() > REORDER_DEPTH {
+                self.lost += 1;
+                out.extend_from_slice(&self.last);
+            } else {
+                break;
+            }
+            self.next = Some(want.wrapping_add(1));
+        }
+        out
+    }
+}
+
+/// What a receiver says about our audio (RTCP reception report).
+struct Reception {
+    lost: i32,
+    /// In samples (8 per ms).
+    jitter: u32,
+}
+
+fn reception_reports(mut p: &[u8], ssrc: u32) -> Vec<Reception> {
+    let word = |b: &[u8], i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let mut out = Vec::new();
+    while p.len() >= 8 && p[0] >> 6 == 2 {
+        let len = ((p[2] as usize) << 8 | p[3] as usize) * 4 + 4;
+        if len > p.len() {
+            break;
+        }
+        let blocks = match p[1] {
+            200 => 28,
+            201 => 8,
+            _ => len,
+        };
+        for b in p[blocks.min(len)..len]
+            .chunks(24)
+            .filter(|b| b.len() == 24)
+            .take((p[0] & 31) as usize)
+        {
+            if word(b, 0) == ssrc {
+                out.push(Reception {
+                    lost: (word(b, 4) << 8) as i32 >> 8,
+                    jitter: word(b, 12),
+                });
+            }
+        }
+        p = &p[len..];
+    }
+    out
+}
+
+/// A socket for the audio on an even port and, if it's free, one on the port after it for the
+/// reports about it.
+fn audio_sockets() -> std::io::Result<(UdpSocket, Option<UdpSocket>)> {
+    for _ in 0..20 {
+        let rtp = UdpSocket::bind("0.0.0.0:0")?;
+        let port = rtp.local_addr()?.port();
+        if port % 2 == 0 {
+            if let Ok(c) = UdpSocket::bind(("0.0.0.0", port + 1)) {
+                c.set_nonblocking(true)?;
+                return Ok((rtp, Some(c)));
+            }
+        }
+    }
+    Ok((UdpSocket::bind("0.0.0.0:0")?, None))
+}
+
 struct Call {
     cfg: SipConfig,
     sip: UdpSocket,
     rtp: UdpSocket,
+    /// The port after `rtp`'s, for the far end's reports on our audio.
+    rtcp: Option<UdpSocket>,
+    next_report: Instant,
+    heard: Option<Reception>,
     host: String,
     /// The address others see us at (learned from the server's `received`/`rport`).
     public: (String, u16),
@@ -337,6 +631,19 @@ struct Call {
     received: Vec<u8>,
     /// Call progress for the log ("SIP: ...").
     notes: Vec<String>,
+    audio: AudioIn,
+    /// The server's password challenge, kept to sign the hang-up too.
+    challenge: Option<Challenge>,
+    /// When to send the INVITE again if the server hasn't answered it (UDP can lose it).
+    resend_at: Instant,
+    resend_gap: Duration,
+    server_replied: bool,
+    said_ringing: bool,
+    /// A call we answered shares the registration's socket: the modem reads it and hands
+    /// the call's messages over (`on_sip`), so the call doesn't read it itself.
+    feed_only: bool,
+    /// For a call we answered: our 200 OK, sent again until the server acknowledges it.
+    answered: Option<Answered>,
 }
 
 impl Call {
@@ -352,7 +659,7 @@ impl Call {
             .ok_or(format!("{host}: no address"))?;
         let sip = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
         sip.connect(server).map_err(|e| e.to_string())?;
-        let rtp = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+        let (rtp, rtcp) = audio_sockets().map_err(|e| e.to_string())?;
         sip.set_nonblocking(true).map_err(|e| e.to_string())?;
         rtp.set_nonblocking(true).map_err(|e| e.to_string())?;
         let local = sip.local_addr().map_err(|e| e.to_string())?;
@@ -384,6 +691,9 @@ impl Call {
             cfg: cfg.clone(),
             sip,
             rtp,
+            rtcp,
+            next_report: Instant::now(),
+            heard: None,
             host,
             public: (ip, local.port()),
             invite,
@@ -403,14 +713,19 @@ impl Call {
             ssrc: u32::from_str_radix(&random_hex(8), 16).unwrap_or(1),
             received: Vec::new(),
             notes: Vec::new(),
+            audio: AudioIn::default(),
+            challenge: None,
+            resend_at: Instant::now(),
+            resend_gap: Duration::from_millis(500),
+            server_replied: false,
+            said_ringing: false,
+            feed_only: false,
+            answered: None,
         };
         call.invite.body = build_sdp(&call.public.0, rtp_port, 0, false, 1);
         call.notes.push(format!(
-            "calling {} through {}:{} as {}",
-            call.invite.uri,
-            call.host,
-            cfg.port,
-            cfg.user.trim()
+            "calling {} through {}:{}",
+            call.invite.uri, call.host, cfg.port
         ));
         call.send_invite();
         Ok(call)
@@ -423,6 +738,66 @@ impl Call {
     fn send_invite(&mut self) {
         let b = self.invite.render(&self.public.0, self.public.1, &self.branch);
         self.send(&b);
+        self.resend_gap = Duration::from_millis(500);
+        self.resend_at = Instant::now() + self.resend_gap;
+        self.server_replied = false;
+    }
+
+    /// What the line was like, for the log.
+    fn note_audio(&mut self) {
+        let a = std::mem::take(&mut self.audio);
+        if a.got > 0 {
+            self.notes.push(format!(
+                "audio: {} packets received, {} lost, {} late",
+                a.got, a.lost, a.late
+            ));
+            if let Some(r) = self.heard.take() {
+                self.notes.push(format!(
+                    "audio to the phone: {} packets sent, {} lost, jitter {:.0} ms (as far as the SIP server sees)",
+                    self.stamp / 160,
+                    r.lost,
+                    r.jitter as f64 / 8.0
+                ));
+            }
+        }
+    }
+
+    /// RTCP: send our sender report every 2 s and read what the far end says about the audio
+    /// it gets from us.
+    fn swap_reports(&mut self) {
+        let Some(sock) = &self.rtcp else { return };
+        let mut buf = [0u8; 2048];
+        while let Ok((n, _)) = sock.recv_from(&mut buf) {
+            if let Some(r) = reception_reports(&buf[..n], self.ssrc).pop() {
+                self.heard = Some(r);
+            }
+        }
+        let now = Instant::now();
+        if now < self.next_report {
+            return;
+        }
+        self.next_report = now + Duration::from_secs(2);
+        if let Some(to) = self.remote_rtp {
+            let to = SocketAddr::new(to.ip(), to.port().wrapping_add(1));
+            let unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let sent = self.stamp / 160;
+            let mut p = vec![0x80, 200, 0, 6];
+            p.extend(self.ssrc.to_be_bytes());
+            p.extend((unix.as_secs().wrapping_add(2_208_988_800) as u32).to_be_bytes());
+            p.extend((((unix.subsec_nanos() as u64) << 32) / 1_000_000_000).to_be_bytes()[4..].iter());
+            p.extend(self.stamp.to_be_bytes());
+            p.extend(sent.to_be_bytes());
+            p.extend((sent.wrapping_mul(160)).to_be_bytes());
+            // a name for the stream (CNAME), as every report must carry
+            p.extend([0x81, 202, 0, 3]);
+            p.extend(self.ssrc.to_be_bytes());
+            p.extend([1, 5]);
+            p.extend(b"modem");
+            p.push(0);
+            let _ = sock.send_to(&p, to);
+        }
     }
 
     /// ACK for a final answer to our INVITE (in the INVITE's transaction for failures).
@@ -443,42 +818,125 @@ impl Call {
         self.send(&b);
     }
 
-    /// Hang up: BYE when answered, CANCEL while ringing.
+    /// Hang up: BYE when answered, CANCEL while ringing. Sent again until the server confirms
+    /// it (for up to 1.5 s): a hang-up lost on the way would leave the line in use, and the next
+    /// call would find it busy.
     fn end(&mut self) {
+        self.note_audio();
         let mut req = self.invite.clone();
         req.body.clear();
         req.content_type = None;
-        match self.state {
-            CallState::Up => {
-                req.method = "BYE".into();
-                req.uri = self.remote_target.clone();
-                req.cseq += 1;
-                if let Some(t) = &self.to_tag {
-                    req.to = format!("{};tag={t}", self.invite.to);
-                }
-                req.extra = self.routes.iter().map(|r| ("Route".to_string(), r.clone())).collect();
-                let b = req.render(&self.public.0, self.public.1, &new_branch());
-                self.send(&b);
+        let up = self.state == CallState::Up;
+        let mut branch = self.branch.clone();
+        if up {
+            req.method = "BYE".into();
+            req.uri = self.remote_target.clone();
+            req.cseq += 1;
+            if let Some(t) = &self.to_tag {
+                req.to = format!("{};tag={t}", self.invite.to);
             }
-            CallState::Inviting => {
-                req.method = "CANCEL".into();
-                let b = req.render(&self.public.0, self.public.1, &self.branch);
-                self.send(&b);
-            }
+            req.extra = self.routes.iter().map(|r| ("Route".to_string(), r.clone())).collect();
+            req.auth = self.sign("BYE", &req.uri);
+            branch = new_branch();
+        } else {
+            req.method = "CANCEL".into();
         }
+        let mut signed_again = false;
+        let end = Instant::now() + Duration::from_millis(1500);
+        let mut next = Instant::now();
+        let mut buf = [0u8; 4096];
+        while Instant::now() < end {
+            if Instant::now() >= next {
+                let b = req.render(&self.public.0, self.public.1, &branch);
+                self.send(&b);
+                next = Instant::now() + Duration::from_millis(500);
+            }
+            while let Ok(n) = self.sip.recv(&mut buf) {
+                let Some(m) = SipMsg::parse(&buf[..n]) else { continue };
+                if m.call_id() != self.invite.call_id {
+                    continue;
+                }
+                if m.is_request() {
+                    // both ends hung up at once
+                    let ok = build_response(&m, 200, "OK", None, &[], None, &[]);
+                    self.send(&ok);
+                    if m.method() == "BYE" {
+                        return;
+                    }
+                    continue;
+                }
+                let status = m.status();
+                match m.method().as_str() {
+                    "INVITE" if status >= 200 => {
+                        self.send_ack(&m, status < 300);
+                        if !up && status >= 300 {
+                            return; // 487: the cancelled call is over
+                        }
+                    }
+                    "BYE" if matches!(status, 401 | 407) && !signed_again => {
+                        signed_again = true;
+                        self.challenge = Challenge::from_response(&m);
+                        req.auth = self.sign("BYE", &req.uri);
+                        req.cseq += 1;
+                        branch = new_branch();
+                        next = Instant::now();
+                    }
+                    "BYE" if status >= 200 => return,
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if up {
+            self.notes.push("the server didn't confirm the hang-up".into());
+        }
+    }
+
+    /// The answer to the server's password challenge for a request, if it asked for one.
+    fn sign(&mut self, method: &str, uri: &str) -> Option<(String, String)> {
+        let user = self.cfg.user.trim().to_string();
+        let password = self.cfg.password.clone();
+        self.challenge.as_mut().map(|c| c.answer(&user, &password, method, uri))
     }
 
     /// Handle SIP and audio. `Err(result code)` ends the call.
     fn poll(&mut self) -> Result<Option<Event>, String> {
         let mut buf = [0u8; 4096];
-        while let Ok(n) = self.sip.recv(&mut buf) {
+        while !self.feed_only {
+            let Ok(n) = self.sip.recv(&mut buf) else { break };
             if let Some(m) = SipMsg::parse(&buf[..n]) {
                 self.on_sip(&m)?;
             }
         }
+        if let Some(a) = self.answered.as_mut().filter(|a| !a.acked) {
+            if Instant::now() >= a.resend_at {
+                if a.since.elapsed() > Duration::from_secs(32) {
+                    self.notes
+                        .push("the SIP server never confirmed that we answered; hanging up".into());
+                    self.end();
+                    return Err("NO CARRIER".into());
+                }
+                a.gap = (a.gap * 2).min(Duration::from_secs(4));
+                a.resend_at = Instant::now() + a.gap;
+                let ok = a.ok.clone();
+                self.send(&ok);
+            }
+        }
+        if self.state == CallState::Inviting && !self.server_replied && Instant::now() >= self.resend_at {
+            let b = self.invite.render(&self.public.0, self.public.1, &self.branch);
+            self.send(&b);
+            self.resend_gap = (self.resend_gap * 2).min(Duration::from_secs(4));
+            self.resend_at = Instant::now() + self.resend_gap;
+        }
         if self.state == CallState::Inviting && self.started.elapsed() > self.timeout {
-            self.notes
-                .push(format!("no answer within {} s", self.timeout.as_secs()));
+            self.notes.push(if self.server_replied {
+                format!("no answer within {} s", self.timeout.as_secs())
+            } else {
+                format!(
+                    "no reply from the SIP server {}:{} (check its name and the firewall)",
+                    self.host, self.cfg.port
+                )
+            });
             self.end();
             return Err("NO CARRIER".into());
         }
@@ -492,13 +950,17 @@ impl Call {
             }
             // Symmetric RTP: answer where the audio comes from (helps behind NAT).
             self.remote_rtp = Some(from);
+            let seq = u16::from_be_bytes([buf[2], buf[3]]);
+            let ssrc = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
             let samples: Vec<i16> = buf[12..n].iter().map(|&u| ulaw_to_linear(u)).collect();
+            let samples = self.audio.take(ssrc, seq, samples);
             let bytes = self.modem.receive(&samples);
             self.received.extend(bytes);
         }
+        self.swap_reports();
         // Audio out: a 20 ms frame every 20 ms.
         let now = Instant::now();
-        if now >= self.next_frame {
+        while now >= self.next_frame {
             if now - self.next_frame > Duration::from_millis(200) {
                 self.next_frame = now;
             }
@@ -525,6 +987,7 @@ impl Call {
                     return Err("NO CARRIER".into());
                 }
                 Event::CarrierLost => {
+                    self.notes.push("modem: the phone's carrier went away".into());
                     self.end();
                     return Err("NO CARRIER".into());
                 }
@@ -538,10 +1001,53 @@ impl Call {
         if m.is_request() {
             // The far end hung up, or the server checks on us.
             let to_tag = self.invite.from.split("tag=").nth(1).map(|s| s.to_string());
+            let method = m.method();
+            if let Some(a) = self.answered.as_mut() {
+                if method == "ACK" {
+                    a.acked = true;
+                } else if method == "INVITE" && m.cseq().0 == a.cseq {
+                    // the server didn't get our 200 OK yet
+                    let ok = a.ok.clone();
+                    self.send(&ok);
+                    return Ok(());
+                }
+            }
+            if method == "ACK" {
+                return Ok(());
+            }
+            if method == "INVITE" && m.call_id() == self.invite.call_id {
+                // The server renews the call or moves its audio: answer with our audio address
+                // again, or it would drop the call.
+                if let Some(to) =
+                    parse_sdp(&m.body).and_then(|s| format!("{}:{}", s.addr, s.port).parse::<SocketAddr>().ok())
+                {
+                    if to.port() != 0 && !to.ip().is_unspecified() {
+                        self.remote_rtp = Some(to);
+                    }
+                }
+                let port = self.rtp.local_addr().map(|a| a.port()).unwrap_or(0);
+                let sdp = build_sdp(&self.public.0, port, 0, false, 3);
+                let contact = self.invite.contact.clone().unwrap_or_default();
+                let ok = build_response(
+                    m,
+                    200,
+                    "OK",
+                    to_tag.as_deref(),
+                    &[("Contact", contact)],
+                    Some("application/sdp"),
+                    &sdp,
+                );
+                self.send(&ok);
+                return Ok(());
+            }
             let ok = build_response(m, 200, "OK", to_tag.as_deref(), &[], None, &[]);
             self.send(&ok);
-            return match m.method().as_str() {
-                "BYE" | "CANCEL" => Err("NO CARRIER".into()),
+            return match method.as_str() {
+                "BYE" | "CANCEL" => {
+                    self.notes.push("the other end hung up".into());
+                    self.note_audio();
+                    Err("NO CARRIER".into())
+                }
                 _ => Ok(()),
             };
         }
@@ -549,6 +1055,7 @@ impl Call {
             return Ok(());
         }
         let status = m.status();
+        self.server_replied = true;
         // Learn the address the server sees us at, for Contact and SDP.
         if let Some(via) = m.header("via") {
             if let (Some(ip), Some(port)) = (param(via, "received"), param(via, "rport").and_then(|p| p.parse().ok())) {
@@ -556,7 +1063,13 @@ impl Call {
             }
         }
         match status {
-            100..=199 => Ok(()),
+            100..=199 => {
+                if status >= 180 && !self.said_ringing {
+                    self.said_ringing = true;
+                    self.notes.push(format!("ringing ({status} {})", m.reason()));
+                }
+                Ok(())
+            }
             200..=299 => {
                 if self.state == CallState::Up {
                     self.send_ack(m, true); // a repeated 200 OK
@@ -578,12 +1091,12 @@ impl Call {
             }
             401 | 407 if !self.authorized => {
                 self.send_ack(m, false);
-                let mut ch = Challenge::from_response(m).ok_or("NO CARRIER")?;
+                self.challenge = Some(Challenge::from_response(m).ok_or("NO CARRIER")?);
                 self.authorized = true;
                 self.notes
                     .push(format!("server asked for the password ({status}); logging in"));
-                self.invite.auth =
-                    Some(ch.answer(self.cfg.user.trim(), &self.cfg.password, "INVITE", &self.invite.uri));
+                let uri = self.invite.uri.clone();
+                self.invite.auth = self.sign("INVITE", &uri);
                 self.invite.cseq += 1;
                 let user = self.cfg.user.trim().to_string();
                 self.invite.contact = Some(format!("<sip:{user}@{}:{}>", self.public.0, self.public.1));
@@ -596,9 +1109,10 @@ impl Call {
             _ => {
                 self.send_ack(m, false);
                 self.notes.push(format!(
-                    "call failed: {} {} ({} via {})",
+                    "call failed: {} {} after {} s ({} via {})",
                     status,
                     m.reason(),
+                    self.started.elapsed().as_secs(),
                     self.invite.uri,
                     self.host
                 ));
@@ -613,6 +1127,82 @@ impl Call {
 }
 
 /// A G.711 u-law byte to a 16-bit sample.
+/// Ask the server whether it knows the account, without placing a call: a REGISTER that names
+/// no contact only asks (RFC 3261, 10.2.3), so nothing changes on the server.
+pub fn check_account(cfg: &SipConfig) -> Result<String, String> {
+    let host = cfg.server.trim().to_string();
+    let user = cfg.user.trim().to_string();
+    let server = (host.as_str(), cfg.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("can't find the SIP server {host}: {e}"))?
+        .find(|a| a.is_ipv4())
+        .ok_or(format!("can't find the SIP server {host}"))?;
+    let sip = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    sip.connect(server).map_err(|e| e.to_string())?;
+    sip.set_read_timeout(Some(Duration::from_millis(100)))
+        .map_err(|e| e.to_string())?;
+    let local = sip.local_addr().map_err(|e| e.to_string())?;
+    let ip = local.ip().to_string();
+    let uri = format!("sip:{host}");
+    let mut req = RequestSpec {
+        method: "REGISTER".into(),
+        uri: uri.clone(),
+        from: format!("<sip:{user}@{host}>;tag={}", random_hex(10)),
+        to: format!("<sip:{user}@{host}>"),
+        call_id: format!("{}@{ip}", random_hex(16)),
+        cseq: 1,
+        contact: None,
+        extra: Vec::new(),
+        content_type: None,
+        body: Vec::new(),
+        auth: None,
+    };
+    let mut branch = new_branch();
+    let end = Instant::now() + Duration::from_secs(8);
+    let mut next = Instant::now();
+    let mut gap = Duration::from_millis(500);
+    let mut signed = false;
+    let mut buf = [0u8; 4096];
+    while Instant::now() < end {
+        if Instant::now() >= next {
+            let _ = sip.send(&req.render(&ip, local.port(), &branch));
+            next = Instant::now() + gap;
+            gap *= 2;
+        }
+        let Ok(n) = sip.recv(&mut buf) else { continue };
+        let Some(m) = SipMsg::parse(&buf[..n]) else { continue };
+        // an answer to the request before this one can still come in
+        if m.is_request() || m.call_id() != req.call_id || m.cseq().0 != req.cseq {
+            continue;
+        }
+        match m.status() {
+            100..=199 => {}
+            200..=299 => return Ok("the SIP server accepted the user name and password".into()),
+            401 | 407 if !signed => {
+                signed = true;
+                let mut c =
+                    Challenge::from_response(&m).ok_or("the SIP server asked for a login this program can't do")?;
+                req.auth = Some(c.answer(&user, &cfg.password, "REGISTER", &uri));
+                req.cseq += 1;
+                branch = new_branch();
+                next = Instant::now();
+                gap = Duration::from_millis(500);
+            }
+            s @ (401 | 403 | 404 | 407) => {
+                return Err(format!(
+                    "the SIP server refused the account ({s} {}): check the user name and password",
+                    m.reason()
+                ))
+            }
+            s => return Err(format!("the SIP server answered {s} {}", m.reason())),
+        }
+    }
+    Err(format!(
+        "no reply from the SIP server {host}:{} (check its name, the port and the firewall)",
+        cfg.port
+    ))
+}
+
 fn ulaw_to_linear(u: u8) -> i16 {
     let u = !u;
     let sign = u & 0x80;
@@ -638,6 +1228,28 @@ mod tests {
     }
 
     #[test]
+    fn audio_packets_are_put_in_order_and_gaps_filled() {
+        let mut a = AudioIn::default();
+        let pkt = |v: i16| vec![v; 4];
+        assert_eq!(a.take(1, 65534, pkt(1)), pkt(1));
+        assert!(a.take(1, 0, pkt(3)).is_empty(), "65535 is still missing");
+        assert_eq!(a.take(1, 65535, pkt(2)), [pkt(2), pkt(3)].concat());
+        assert!(a.take(1, 65535, pkt(2)).is_empty(), "a repeat is dropped");
+        // packet 1 never comes: after three more it is filled with a repeat of packet 0
+        for s in 2..=4 {
+            assert!(a.take(1, s, pkt(10 + s as i16)).is_empty());
+        }
+        assert_eq!(
+            a.take(1, 5, pkt(15)),
+            [pkt(3), pkt(12), pkt(13), pkt(14), pkt(15)].concat()
+        );
+        assert_eq!((a.lost, a.late), (1, 1));
+        // a new stream starts afresh
+        assert_eq!(a.take(2, 900, pkt(7)), pkt(7));
+        assert_eq!(a.lost, 1);
+    }
+
+    #[test]
     fn answers_at_commands_without_a_call() {
         let m = SipModem::start(SipConfig::default());
         m.write(b"ATZ\rATE1Q0V1S37=5L3\r");
@@ -650,6 +1262,129 @@ mod tests {
             String::from_utf8(m.read()).unwrap().contains("NO CARRIER"),
             "no account set up"
         );
+    }
+
+    /// Taking a call through a stand-in SIP server on this computer: the modem registers
+    /// (signing in when asked), rings on the server's INVITE, answers it on ATA with its audio
+    /// address, and reports NO CARRIER when the caller hangs up; it ends by unregistering.
+    #[test]
+    fn takes_a_call_when_listening() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let m = SipModem::listen(SipConfig {
+            server: "127.0.0.1".into(),
+            port: server.local_addr().unwrap().port(),
+            user: "home".into(),
+            password: "pw".into(),
+            ..Default::default()
+        });
+        let mut buf = [0u8; 8192];
+        let get = |want: &str| -> (SipMsg, SocketAddr) {
+            let mut b = [0u8; 8192];
+            loop {
+                let (n, from) = server.recv_from(&mut b).expect(want);
+                if let Some(msg) = SipMsg::parse(&b[..n]) {
+                    if msg.method() == want {
+                        return (msg, from);
+                    }
+                }
+            }
+        };
+        // the registration: asked for a password, then accepted
+        let (reg, pc) = get("REGISTER");
+        assert!(reg.header("contact").is_some());
+        assert_eq!(reg.header("expires"), Some("300"));
+        let challenge = build_response(
+            &reg,
+            401,
+            "Unauthorized",
+            None,
+            &[("WWW-Authenticate", "Digest realm=\"t\", nonce=\"n1\"".to_string())],
+            None,
+            &[],
+        );
+        server.send_to(&challenge, pc).unwrap();
+        let (reg, _) = get("REGISTER");
+        assert!(reg
+            .header("authorization")
+            .is_some_and(|a| a.contains("username=\"home\"")));
+        let contact = reg.header("contact").unwrap().to_string();
+        let ok = build_response(
+            &reg,
+            200,
+            "OK",
+            Some("s1"),
+            &[("Contact", format!("{contact};expires=60"))],
+            None,
+            &[],
+        );
+        server.send_to(&ok, pc).unwrap();
+        // a call comes in
+        let caller_rtp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rtp_port = caller_rtp.local_addr().unwrap().port();
+        let invite = RequestSpec {
+            method: "INVITE".into(),
+            uri: uri_of(&contact),
+            from: "<sip:5550004321@127.0.0.1>;tag=c1".into(),
+            to: "<sip:5550001234@127.0.0.1>".into(),
+            call_id: "call-1".into(),
+            cseq: 7,
+            contact: Some("<sip:5550004321@127.0.0.1:5999>".into()),
+            extra: Vec::new(),
+            content_type: Some("application/sdp".into()),
+            body: build_sdp("127.0.0.1", rtp_port, 0, false, 1),
+            auth: None,
+        };
+        server
+            .send_to(&invite.render("127.0.0.1", 5999, &new_branch()), pc)
+            .unwrap();
+        let mut said = String::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !said.contains("RING") && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+            said.push_str(&String::from_utf8_lossy(&m.read()));
+        }
+        assert!(said.contains("incoming call from 5550004321"), "{said}");
+        assert!(said.contains("RING"), "{said}");
+        m.write(b"ATA\r");
+        let ok = loop {
+            let (n, _) = server.recv_from(&mut buf).expect("200 OK");
+            let r = SipMsg::parse(&buf[..n]).unwrap();
+            if r.status() == 200 && r.method() == "INVITE" {
+                break r;
+            }
+        };
+        let to = ok.header("to").unwrap().to_string();
+        assert!(tag_of(&to).is_some());
+        assert!(parse_sdp(&ok.body).is_some_and(|s| s.port != 0 && s.payloads.contains(&0)));
+        // the modem's answer tone comes to the caller's audio address
+        caller_rtp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        assert!(caller_rtp.recv_from(&mut buf).is_ok(), "no audio from the modem");
+        let mut ack = invite.clone();
+        ack.method = "ACK".into();
+        ack.to = to.clone();
+        ack.body.clear();
+        server
+            .send_to(&ack.render("127.0.0.1", 5999, &new_branch()), pc)
+            .unwrap();
+        // the caller hangs up
+        let mut bye = ack.clone();
+        bye.method = "BYE".into();
+        bye.cseq = 8;
+        server
+            .send_to(&bye.render("127.0.0.1", 5999, &new_branch()), pc)
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut said = String::new();
+        while !said.contains("NO CARRIER") && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+            said.push_str(&String::from_utf8_lossy(&m.read()));
+        }
+        assert!(said.contains("NO CARRIER"), "{said}");
+        // closing the modem takes the registration back
+        drop(m);
+        let (reg, _) = get("REGISTER");
+        assert_eq!(reg.header("expires"), Some("0"));
     }
 
     #[test]

@@ -257,6 +257,11 @@ impl App {
                             ui.end_row();
                         };
                         row(ui, "Problem:", &alarm.description);
+                        if let Some(why) = alarm_number(&alarm.description).and_then(alarm_trigger) {
+                            ui.label("What raises it:");
+                            ui.add(egui::Label::new(why).wrap());
+                            ui.end_row();
+                        }
                         row(ui, "Reported:", &alarm.time);
                         row(ui, "Route:", &route);
                         row(ui, "Site Contact:", &site.contact);
@@ -808,7 +813,7 @@ impl App {
             .call_records
             .iter()
             .filter(|r| Some(&r.ani) == ani.as_ref())
-            .filter(|r| ty.is_empty() || r.call_type == ty)
+            .filter(|r| ty.is_empty() || r.call_type.starts_with(ty.as_str()))
             .collect();
         let last = ani
             .as_ref()
@@ -842,7 +847,17 @@ impl App {
                         })
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut pick_type, String::new(), "All calls");
-                            for t in ["Local Coin", "Other Coin", "Zero Plus", "Dial Around"] {
+                            for t in [
+                                "Local Coin",
+                                "Other Coin",
+                                "Zero Plus",
+                                "Zero Minus",
+                                "Dial Around",
+                                "Debit Card",
+                                "Dataport",
+                                "Call Home",
+                                "Other",
+                            ] {
                                 ui.selectable_value(&mut pick_type, t.to_string(), t);
                             }
                         });

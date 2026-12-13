@@ -157,6 +157,7 @@ impl App {
             .unwrap_or(("Item", "Value"));
         let mut ok = false;
         let mut cancel = false;
+        let voice_msg = &mut self.cfg.voice_msg;
         let title = format!("{} File Editor", f.kind);
         let close = style::child_window(ctx, "cfgfileedit", &title, self.area, pos2, 480.0, |ui| {
             egui::Grid::new("cfgfe").num_columns(2).show(ui, |ui| {
@@ -200,39 +201,221 @@ impl App {
                     ui.small("Without a .R94 file, \"Download Rates\" can't send this file to a real phone.");
                 }
             }
-            egui::Frame::default()
-                .fill(style::WHITE)
-                .inner_margin(4.0)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("cfgrows")
-                        .max_height(220.0)
-                        .show(ui, |ui| {
-                            egui::Grid::new("cfgrowsgrid")
-                                .num_columns(3)
-                                .striped(true)
-                                .show(ui, |ui| {
-                                    ui.strong(h1);
-                                    ui.strong(h2);
-                                    ui.label("");
-                                    ui.end_row();
-                                    let mut remove = None;
-                                    for (i, (a, b)) in f.rows.iter_mut().enumerate() {
-                                        ui.add(egui::TextEdit::singleline(a).desired_width(150.0));
-                                        ui.add(egui::TextEdit::singleline(b).desired_width(220.0));
-                                        if ui.small_button("Delete").clicked() {
-                                            remove = Some(i);
-                                        }
-                                        ui.end_row();
-                                    }
-                                    if let Some(i) = remove {
-                                        f.rows.remove(i);
-                                    }
-                                });
-                        });
+            if f.kind == "Speed Dial" {
+                ui.horizontal(|ui| {
+                    ui.label("PNM speed dial file (.S94, optional):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut f.binary_path)
+                            .desired_width(250.0)
+                            .hint_text("blank = send the list below"),
+                    );
                 });
+                match crate::calls::speed_dial_bytes(f) {
+                    Ok((bytes, notes)) => {
+                        let n = crate::link::read_speed_dial_file(&bytes).len();
+                        let from = if f.binary_path.trim().is_empty() {
+                            "the list below"
+                        } else {
+                            "the .S94 file"
+                        };
+                        ui.small(format!(
+                            "{n} speed dial(s) from {from}: sent with \"Download Speed Dial\" (a 109-byte header and the table of codes *20-*69), then stored in the phone's EEPROM."
+                        ));
+                        for note in notes {
+                            ui.colored_label(egui::Color32::from_rgb(170, 0, 0), note);
+                        }
+                    }
+                    Err(e) => {
+                        ui.colored_label(egui::Color32::from_rgb(170, 0, 0), format!("Can't send yet: {e}"));
+                    }
+                }
+                ui.small("Codes are *20 to *69; numbers up to 11 digits (* and # allowed). The phone places speed dials only when its options route call type 17 (option C261).");
+            }
+            if f.kind == "Voice" {
+                ui.horizontal(|ui| {
+                    ui.label("PNM voice file to send:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut f.binary_path)
+                            .desired_width(300.0)
+                            .hint_text("C:\\...\\voice file"),
+                    );
+                });
+                let red = egui::Color32::from_rgb(170, 0, 0);
+                let p = f.binary_path.trim();
+                if p.is_empty() {
+                    ui.small("Without a file attached, \"Download Voice\" sends nothing. A voice chip image (.BIN) can be attached too, to list and hear its prompts.");
+                } else {
+                    let rom = std::fs::read(p)
+                        .ok()
+                        .filter(|b| b.len() == 0x10000 || b.len() == 0x20000)
+                        .and_then(|b| crate::voice::VoiceRom::load(&b).ok());
+                    match std::fs::read(p) {
+                        Ok(_) if rom.is_some() => {
+                            let rom = rom.as_ref().unwrap();
+                            ui.small(format!(
+                                "A voice chip image (27C010): {}. It goes on the chip, not down the line, so \"Download Voice\" won't send it.",
+                                rom.summary()
+                            ));
+                            let dir = crate::voice::wav_folder(std::path::Path::new(p));
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button("Save every prompt as a WAV file")
+                                    .on_hover_text(format!("Into {}", dir.display()))
+                                    .clicked()
+                                {
+                                    *voice_msg = match rom.save_wavs(&dir) {
+                                        Ok(n) => format!("Saved {n} WAV files in {}", dir.display()),
+                                        Err(e) => format!("Couldn't save in {}: {e}", dir.display()),
+                                    };
+                                }
+                                ui.small(voice_msg.as_str());
+                            });
+                            egui::CollapsingHeader::new("Prompts on the chip")
+                                .id_salt("voiceprompts")
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                                        for pr in &rom.prompts {
+                                            ui.monospace(format!(
+                                                "page {}  prompt {:3} ({:02X})  {:5.2} s  {}",
+                                                pr.page + 1,
+                                                pr.number,
+                                                pr.number,
+                                                pr.seconds(),
+                                                crate::voice::wav_name(pr)
+                                            ));
+                                        }
+                                    });
+                                });
+                            ui.small("Page 1 is what the phone says; page 2 is what it says with its second-language option on. To change the prompts, build a new image from recordings (ELCOMPILER's Voice ROM tab), write it to a 27C010 and fit it in the phone.");
+                        }
+                        Ok(bytes) => match crate::link::memory_file_info(&bytes) {
+                            Ok(i) => {
+                                ui.small(format!(
+                                    "\"Download Voice\" sends it as PNM does (a 109-byte header, then the body in blocks): {}.",
+                                    i.summary()
+                                ));
+                                if i.problems.is_empty() {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(0, 110, 0),
+                                        "The phone's download command takes a file like this.",
+                                    );
+                                } else {
+                                    ui.colored_label(red, "Not sent:");
+                                    for pr in &i.problems {
+                                        ui.colored_label(red, format!("- {pr}"));
+                                    }
+                                }
+                                for w in &i.warnings {
+                                    ui.colored_label(red, format!("Careful: {w}"));
+                                }
+                            }
+                            Err(e) => {
+                                ui.colored_label(red, format!("Can't send: {e}"));
+                            }
+                        },
+                        Err(_) => {
+                            ui.colored_label(red, "File not found");
+                        }
+                    }
+                }
+                ui.small("A Series 5 phone speaks from its voice EPROM (a 27C010 chip, 128 KB of recorded prompts), and its download command can only write its battery RAM: no download changes what it says. New prompts mean a new chip (ELCOMPILER's Voice ROM tab builds one from recordings). A PNM voice file goes where its own header says; the rows below are notes only.");
+            }
+            if f.kind == "Program" {
+                ui.horizontal(|ui| {
+                    ui.label("Program file (.V94):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut f.binary_path)
+                            .desired_width(330.0)
+                            .hint_text("C:\\...\\program.V94"),
+                    );
+                });
+                let p = f.binary_path.trim();
+                if p.is_empty() {
+                    ui.small("Without a file attached, \"Download Program\" can't send anything.");
+                } else {
+                    match std::fs::read(p) {
+                        Ok(bytes) => match crate::link::program_info(&bytes) {
+                            Ok(i) => {
+                                let model = match i.model_code.as_str() {
+                                    "LP" => "Series 5 (LP)".to_string(),
+                                    "KX" => "KX-5502 (KX)".to_string(),
+                                    other => other.to_string(),
+                                };
+                                let (how, secs) = crate::link::program_download_plan(&bytes);
+                                let mins = secs.div_ceil(60);
+                                ui.small(format!(
+                                    "Program {} for {model}{}: {} bytes, {} once unpacked. \"Download Program\" sends it {how}, about {mins} minutes at 1200 bit/s.",
+                                    i.version,
+                                    i.program_text.as_ref().map(|t| format!(" (\"{t}\" inside)")).unwrap_or_default(),
+                                    bytes.len(),
+                                    i.unpacked_len,
+                                ));
+                                let red = egui::Color32::from_rgb(170, 0, 0);
+                                if i.problems.is_empty() {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(0, 110, 0),
+                                        "The file passes the checks the phone makes.",
+                                    );
+                                    if i.in_pieces {
+                                        ui.small("It has the emulator's layout (made with ELCOMPILER or the Elcotel emulator), so the app sends it with its own receiver instead of the loader inside the file: the program goes in small pieces, each checked as it arrives, and a piece the line damages is simply sent again. If a call drops partway, the next call carries on where it stopped. It works with phones running 05.04.04 or 05.09.00.");
+                                    }
+                                } else {
+                                    ui.colored_label(red, "Not sent: the phone would refuse it.");
+                                    for pr in &i.problems {
+                                        ui.colored_label(red, format!("- {pr}"));
+                                    }
+                                }
+                                for w in i.warnings {
+                                    ui.colored_label(red, w);
+                                }
+                            }
+                            Err(e) => {
+                                ui.colored_label(egui::Color32::from_rgb(170, 0, 0), format!("Can't send: {e}"));
+                            }
+                        },
+                        Err(_) => {
+                            ui.colored_label(egui::Color32::from_rgb(170, 0, 0), "File not found");
+                        }
+                    }
+                }
+                ui.small("A program file updates the lower half of the phone's firmware (its 32 KB low RAM); the EPROM's upper half stays. The phone checks it when it starts again and raises alarm 14 (bad downloaded program) if it doesn't pass. A ROM dump (.bin) is not a program file.");
+            }
+            let has_rows = f.kind != "Program";
+            if has_rows {
+                egui::Frame::default()
+                    .fill(style::WHITE)
+                    .inner_margin(4.0)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("cfgrows")
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                egui::Grid::new("cfgrowsgrid")
+                                    .num_columns(3)
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        ui.strong(h1);
+                                        ui.strong(h2);
+                                        ui.label("");
+                                        ui.end_row();
+                                        let mut remove = None;
+                                        for (i, (a, b)) in f.rows.iter_mut().enumerate() {
+                                            ui.add_sized([150.0, 20.0], egui::TextEdit::singleline(a));
+                                            ui.add_sized([220.0, 20.0], egui::TextEdit::singleline(b));
+                                            if ui.small_button("Delete").clicked() {
+                                                remove = Some(i);
+                                            }
+                                            ui.end_row();
+                                        }
+                                        if let Some(i) = remove {
+                                            f.rows.remove(i);
+                                        }
+                                    });
+                            });
+                    });
+            }
             ui.horizontal(|ui| {
-                if style::btn(ui, "Add Row") {
+                if has_rows && style::btn(ui, "Add Row") {
                     f.rows.push((String::new(), String::new()));
                 }
                 ok = style::btn(ui, "OK");
@@ -338,6 +521,20 @@ impl App {
             s.init_kx = cur.init_kx.clone();
             s.dial_prefix = cur.dial_prefix.clone();
             s.timeout_secs = cur.timeout_secs;
+            s.connection = cur.connection;
+            s.baud = cur.baud;
+            s.tcp_addr = cur.tcp_addr.clone();
+            s.pnm_codes = cur.pnm_codes.clone();
+            s.sip_server = cur.sip_server.clone();
+            s.sip_port = cur.sip_port;
+            s.sip_user = cur.sip_user.clone();
+            s.sip_password = cur.sip_password.clone();
+            s.clock_at_logon = cur.clock_at_logon;
+            s.redial_tries = cur.redial_tries;
+            s.redial_min = cur.redial_min;
+            s.redial_max = cur.redial_max;
+            s.call_home_number = cur.call_home_number.clone();
+            s.call_home_alarms = cur.call_home_alarms.clone();
             self.db.settings = s;
             self.message("System configuration saved");
             self.save();
@@ -351,7 +548,7 @@ impl App {
         if !self.w.modem {
             return;
         }
-        let pos = at(self.area, 0.18, 0.02);
+        let pos = at(self.area, 0.12, 0.02);
         let mut ok = false;
         let mut cancel = false;
         let mut test = false;
@@ -365,7 +562,7 @@ impl App {
             self.cfg.settings.connection = Connection::Serial;
         }
         // command codes as editable hex text
-        const CODE_NAMES: [&str; 13] = [
+        const CODE_NAMES: [&str; 15] = [
             "Password",
             "Download file",
             "Store in EEPROM",
@@ -379,6 +576,8 @@ impl App {
             "Read clock",
             "Set clock",
             "Data block (RAM image)",
+            "Set totalizer",
+            "Clear alarms",
         ];
         if self.cfg.code_text.len() != CODE_NAMES.len() {
             self.cfg.sip_port_text = self.cfg.settings.sip_port.to_string();
@@ -399,6 +598,8 @@ impl App {
                 o(c.get_time),
                 o(c.set_time),
                 o(c.ram_image),
+                o(c.set_totalizer),
+                o(c.clear_alarms),
             ];
         }
         if let Some(rx) = &self.cfg.modem_test.running {
@@ -432,7 +633,7 @@ impl App {
             "Modem/Communications Settings",
             self.area,
             pos,
-            620.0,
+            760.0,
             |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Connection:");
@@ -514,19 +715,65 @@ impl App {
                                 ui.label("secs");
                             });
                             ui.end_row();
+                            ui.label("If a call fails, redial up to");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut s.redial_tries).range(0..=20));
+                                ui.label("times");
+                            });
+                            ui.end_row();
+                            ui.label("Wait between calls (random)").on_hover_text(
+                                "SIP providers turn calls away when they come too quickly one after another",
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut s.redial_min).range(1..=600));
+                                ui.label("to");
+                                ui.add(egui::DragValue::new(&mut s.redial_max).range(1..=600));
+                                ui.label("secs");
+                            });
+                            ui.end_row();
+                            ui.label("Phones call home to:").on_hover_text(
+                                "The number the Set Call Home command gives the phones: the number of this \
+                                 modem's line, or of the SIP account when the built-in SIP modem waits",
+                            );
+                            ui.add_sized(
+                                [150.0, 20.0],
+                                egui::TextEdit::singleline(&mut s.call_home_number).hint_text("this line's number"),
+                            );
+                            ui.end_row();
+                            ui.label("Alarms that call home:").on_hover_text(
+                                "Alarm numbers, separated by spaces or commas. Blank: the vault code keyed (3), every \
+                                 start-up (4), rates reloaded (5), the cash box (6, 7), a coin jam (9), a bad program \
+                                 (14), full record buffers (16, 20), a call home asked for at the phone (18) and a low \
+                                 battery (28)",
+                            );
+                            let hint = crate::link::DEFAULT_CALL_HOME_ALARMS
+                                .iter()
+                                .map(|a| a.to_string())
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            ui.add_sized(
+                                [150.0, 20.0],
+                                egui::TextEdit::singleline(&mut s.call_home_alarms).hint_text(hint),
+                            );
+                            ui.end_row();
                         });
                     style::group(ui, "Phone command codes (hex)", |ui| {
                         egui::Grid::new("mcodes")
-                            .num_columns(2)
+                            .num_columns(4)
                             .spacing([8.0, 2.0])
                             .show(ui, |ui| {
-                                for (i, n) in CODE_NAMES.iter().enumerate() {
-                                    ui.label(*n);
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut codes[i])
-                                            .desired_width(32.0)
-                                            .char_limit(2),
-                                    );
+                                // two columns, read downwards
+                                let half = CODE_NAMES.len().div_ceil(2);
+                                for row in 0..half {
+                                    for i in [row, row + half] {
+                                        let Some(n) = CODE_NAMES.get(i) else { continue };
+                                        ui.label(*n);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut codes[i])
+                                                .desired_width(32.0)
+                                                .char_limit(2),
+                                        );
+                                    }
                                     ui.end_row();
                                 }
                             });
@@ -537,6 +784,11 @@ impl App {
                     });
                 });
                 ui.small("Init strings: separate several commands with ;  (for example ATZ;AT+SIPMODE=TONES)");
+                ui.checkbox(
+                    &mut s.clock_at_logon,
+                    "Set the phone's clock to this computer's time at every logon (as PNM Plus does)",
+                );
+                ui.small("The logon message carries the time; \"Set Date/Time\" always sets it and reads the clock back. The separate \"Set clock\" code is only for phones that need one.");
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
@@ -607,6 +859,8 @@ impl App {
             c.get_time = p(10);
             c.set_time = p(11);
             c.ram_image = p(12);
+            c.set_totalizer = p(13);
+            c.clear_alarms = p(14);
             let s = self.cfg.settings.clone();
             let d = &mut self.db.settings;
             d.connection = s.connection;
@@ -623,6 +877,12 @@ impl App {
             d.sip_port = s.sip_port;
             d.sip_user = s.sip_user;
             d.sip_password = s.sip_password;
+            d.clock_at_logon = s.clock_at_logon;
+            d.redial_tries = s.redial_tries;
+            d.redial_min = s.redial_min.min(s.redial_max);
+            d.redial_max = s.redial_max.max(s.redial_min);
+            d.call_home_number = s.call_home_number.trim().to_string();
+            d.call_home_alarms = s.call_home_alarms.trim().to_string();
             let label = d.connection.label();
             self.message(format!("Modem settings saved ({label})"));
             self.save();
