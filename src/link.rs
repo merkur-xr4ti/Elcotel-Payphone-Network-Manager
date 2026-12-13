@@ -647,7 +647,8 @@ pub const PROGRAM_FIRST_PART: usize = 0x1000;
 pub const PROGRAM_SECOND_PART: usize = 0x7F00;
 
 /// The phone programs whose file receiver (A6AF-ACE0) the stand-in loader was written for; the
-/// two are byte for byte the same there.
+/// two are byte for byte the same there. 05.09.00 is custom firmware by the Telesfor payphone
+/// project (https://telesfor.org/payphones/doku.php?id=smart).
 const STAND_IN_LOADER_VERSIONS: [&str; 2] = ["05.04.04", "05.09.00"];
 /// The start of the stand-in loader the Elcotel emulator (and ELCOMPILER) put at 100h of a
 /// program file's first part: "bytes left (E02C)? if none, install".

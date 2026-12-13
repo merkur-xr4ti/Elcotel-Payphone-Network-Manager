@@ -16,7 +16,7 @@ classic grey layout and screen names.
 This program was **created with AI**, using the **decompiled source code of the original
 payphone management software (PNM Plus)** as its reference. Its communication with payphones was
 **tested against an emulated Elcotel Series 5 payphone** running the phone's own firmware, and
-reading a phone was also tried on one real Series 5 (program 05.09.00). It was not tested
+reading a phone was also tried on one real Series 5 (program 05.09.00, see [Credits](#credits)). It was not tested
 against every real phone or firmware version. Use it with care on phones in service.
 
 It is not made, endorsed or supported by Elcotel or QuorTech Solutions. "Elcotel", "PNM Plus" and
@@ -32,6 +32,7 @@ It is not made, endorsed or supported by Elcotel or QuorTech Solutions. "Elcotel
 - [Command line](#command-line)
 - [Project layout](#project-layout)
 - [Tests](#tests)
+- [Credits](#credits)
 
 ## Features
 
@@ -798,6 +799,13 @@ The tests cover:
 - characters whose stop bit was left out;
 - putting audio packets back in order;
 - two software modems passing the logon bytes to each other in 8N1 at 1200 and 300 bit/s.
+
+## Credits
+
+- **Series 5 firmware 05.09.00** (05.09.00B on the real phone) is custom firmware made by the
+  Telesfor payphone project, not by Elcotel:
+  <https://telesfor.org/payphones/doku.php?id=smart>. Where this README names 05.09.00 addresses,
+  routines or behaviour, they are from their firmware.
 
 ## License
 

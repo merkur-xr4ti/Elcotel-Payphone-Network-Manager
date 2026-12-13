@@ -5,6 +5,9 @@ use crate::style::{self, Icon};
 use eframe::egui::{self, Pos2, Rect, Vec2};
 use std::time::Instant;
 
+/// Where the custom Series 5 firmware 05.09.00 comes from.
+pub const TELESFOR_SMART: &str = "https://telesfor.org/payphones/doku.php?id=smart";
+
 pub use crate::state::*;
 
 pub struct App {
@@ -654,6 +657,14 @@ impl App {
                     );
                     ui.add_space(2.0);
                     ui.label("It is not made, endorsed or supported by Elcotel or QuorTech Solutions.");
+                });
+                ui.add_space(6.0);
+                style::group(ui, "Credits", |ui| {
+                    ui.label(
+                        "The Series 5 firmware 05.09.00 is custom made by the Telesfor payphone project, \
+                     not by Elcotel:",
+                    );
+                    ui.hyperlink(TELESFOR_SMART);
                 });
                 ui.add_space(6.0);
                 ui.label(format!("Database: {}", Db::path_display()));
