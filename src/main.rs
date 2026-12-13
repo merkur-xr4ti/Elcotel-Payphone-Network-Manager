@@ -13,6 +13,7 @@ mod service;
 mod sip;
 mod state;
 mod style;
+mod telemetry;
 mod voice;
 
 use eframe::egui;
@@ -39,6 +40,15 @@ fn main() -> eframe::Result<()> {
     }
     if let Some(i) = args.iter().position(|a| a == "--voice-rom") {
         std::process::exit(voice::cli_voice_rom(&args[i + 1..]));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--make-branding") {
+        std::process::exit(voice::cli_make_branding(&args[i + 1..]));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--telemetry-phone") {
+        std::process::exit(telemetry::cli_telemetry_phone(&args[i + 1..]));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--telemetry") {
+        std::process::exit(telemetry::cli_telemetry(&args[i + 1..]));
     }
     let mut shot: Option<std::path::PathBuf> = None;
     let mut i = 1;

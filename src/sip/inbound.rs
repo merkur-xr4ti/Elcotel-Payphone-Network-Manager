@@ -437,6 +437,7 @@ impl Call {
                 gap: Duration::from_millis(500),
                 since: now,
             }),
+            voice: None,
         })
     }
 }

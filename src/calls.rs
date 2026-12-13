@@ -327,8 +327,8 @@ impl Db {
                     Err(e) => notes.push(format!("Voice: could not read {}: {e}", f.binary_path)),
                 },
                 Some(f) => notes.push(format!(
-                    "Voice: file {} has no PNM voice file attached (Configuration > Voice Files). The phone's own \
-                     prompts are in its voice EPROM, which no download changes",
+                    "Voice: file {} has no PNM voice file attached (Configuration > Voice Files makes a branding \
+                     file from a recording)",
                     f.name
                 )),
                 None => notes.push("Voice: no voice file is assigned to this phone".into()),
@@ -557,6 +557,32 @@ impl App {
             return self.start_next_call();
         };
         let mut setup = self.db.call_setup(&p);
+        // a voice telemetry call: keys and listening instead of a modem
+        if let Some(action) = q.commands.first().and_then(|c| crate::telemetry::action(c)) {
+            let line = format!("--- {} {} ({}: {}) ---", now_stamp(), p.ani, q.source, action.name);
+            let dialing = format!("Dialing {} through the built-in SIP modem (voice call)", setup.target);
+            self.dial.log.push(line.clone());
+            self.dial.log.push(dialing.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            crate::telemetry::spawn(setup, p.bypass.clone(), action, tx, cancel.clone());
+            self.dial.status = format!("Voice telemetry call to {}", p.ani);
+            self.dial.job = Some(CallJob {
+                ani: p.ani.clone(),
+                commands: q.commands,
+                raw: None,
+                source: q.source,
+                redials: q.redials,
+                busy: q.busy,
+                log: vec![line, dialing],
+                rx,
+                cancel,
+                started: Instant::now(),
+                home: false,
+                idle: false,
+            });
+            return;
+        }
         let (ops, notes) = self.db.ops_for(&p, &q.commands, q.raw);
         if ops.iter().any(|o| matches!(o, Op::SetTime)) {
             setup.set_clock = true;

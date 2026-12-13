@@ -393,6 +393,8 @@ pub struct SdpInfo {
     pub port: u16,
     pub payloads: Vec<u8>,
     pub clearmode_pt: Option<u8>,
+    /// The payload type for keypad tones sent as events (RFC 4733 telephone-event), if offered.
+    pub event_pt: Option<u8>,
 }
 
 pub fn parse_sdp(body: &[u8]) -> Option<SdpInfo> {
@@ -430,6 +432,9 @@ pub fn parse_sdp(body: &[u8]) -> Option<SdpInfo> {
                 if enc.starts_with("CLEARMODE") {
                     info.clearmode_pt = pt;
                 }
+                if enc.starts_with("TELEPHONE-EVENT/8000") {
+                    info.event_pt = pt;
+                }
             }
         }
     }
@@ -454,6 +459,21 @@ pub fn build_sdp(ip: &str, port: u16, pt: u8, clearmode: bool, version: u32) -> 
     };
     format!(
         "v=0\r\no=tfw {id} {version} IN IP4 {ip}\r\ns=TFW SIP Modem\r\nc=IN IP4 {ip}\r\nt=0 0\r\nm=audio {port} RTP/AVP {pt}\r\n{rtpmap}a=ptime:20\r\na=sendrecv\r\n"
+    )
+    .into_bytes()
+}
+
+/// The payload type offered for keypad tone events on voice calls.
+pub const EVENT_PT: u8 = 101;
+
+/// The offer for a voice call: G.711 u-law, and keypad tones as events (RFC 4733).
+pub fn build_voice_sdp(ip: &str, port: u16, version: u32) -> Vec<u8> {
+    let id = random_hex(8);
+    let id: u64 = u64::from_str_radix(&id, 16).unwrap_or(1) % 1_000_000_000;
+    format!(
+        "v=0\r\no=tfw {id} {version} IN IP4 {ip}\r\ns=TFW SIP Modem\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
+         m=audio {port} RTP/AVP 0 {EVENT_PT}\r\na=rtpmap:0 PCMU/8000\r\n\
+         a=rtpmap:{EVENT_PT} telephone-event/8000\r\na=fmtp:{EVENT_PT} 0-16\r\na=ptime:20\r\na=sendrecv\r\n"
     )
     .into_bytes()
 }

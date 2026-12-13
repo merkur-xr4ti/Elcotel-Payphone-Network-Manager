@@ -644,10 +644,44 @@ struct Call {
     feed_only: bool,
     /// For a call we answered: our 200 OK, sent again until the server acknowledges it.
     answered: Option<Answered>,
+    /// A voice call (`VoiceCall`): the audio is kept and keypad tones are sent instead of
+    /// modem tones.
+    voice: Option<VoiceAudio>,
+}
+
+/// The audio of a voice call.
+#[derive(Default)]
+struct VoiceAudio {
+    /// What to send next (keypad tones in the audio); silence when empty.
+    out: std::collections::VecDeque<i16>,
+    /// Keypad tones as events, one per 20 ms frame (None: a frame of quiet between them).
+    events: std::collections::VecDeque<Option<ToneEvent>>,
+    /// The far end takes keypad tone events with this payload type (RFC 4733).
+    event_pt: Option<u8>,
+    /// The time stamp of the tone being sent.
+    event_stamp: u32,
+    /// What the far end said, not taken yet.
+    heard: Vec<i16>,
+}
+
+/// One packet of a keypad tone event.
+#[derive(Clone, Copy, Debug)]
+struct ToneEvent {
+    /// 0-9, 10 (*), 11 (#), 12-15 (A-D).
+    code: u8,
+    /// Which 20 ms frame of the tone (from 1); the duration so far is rame x 160.
+    frame: u16,
+    end: bool,
 }
 
 impl Call {
     fn start(cfg: &SipConfig, number: &str, speed: Speed, timeout: Duration) -> Result<Call, String> {
+        Self::place(cfg, number, speed, timeout, false)
+    }
+
+    /// Place a call; oice makes it a voice call (VoiceCall), which also offers keypad tone
+    /// events.
+    fn place(cfg: &SipConfig, number: &str, speed: Speed, timeout: Duration, voice: bool) -> Result<Call, String> {
         if cfg.server.trim().is_empty() || cfg.user.trim().is_empty() {
             return Err("no SIP account set up (System Configuration)".into());
         }
@@ -686,7 +720,7 @@ impl Call {
             body: Vec::new(),
             auth: None,
         };
-        let rtp_port = rtp.local_addr().map_err(|e| e.to_string())?.port();
+        rtp.local_addr().map_err(|e| e.to_string())?;
         let mut call = Call {
             cfg: cfg.clone(),
             sip,
@@ -721,8 +755,9 @@ impl Call {
             said_ringing: false,
             feed_only: false,
             answered: None,
+            voice: voice.then(VoiceAudio::default),
         };
-        call.invite.body = build_sdp(&call.public.0, rtp_port, 0, false, 1);
+        call.invite.body = call.sdp(1);
         call.notes.push(format!(
             "calling {} through {}:{}",
             call.invite.uri, call.host, cfg.port
@@ -733,6 +768,16 @@ impl Call {
 
     fn send(&self, bytes: &[u8]) {
         let _ = self.sip.send(bytes);
+    }
+
+    /// Our audio offer (or answer): with keypad tone events on a voice call.
+    fn sdp(&self, version: u32) -> Vec<u8> {
+        let port = self.rtp.local_addr().map(|a| a.port()).unwrap_or(0);
+        if self.voice.is_some() {
+            msg::build_voice_sdp(&self.public.0, port, version)
+        } else {
+            build_sdp(&self.public.0, port, 0, false, version)
+        }
     }
 
     fn send_invite(&mut self) {
@@ -954,6 +999,10 @@ impl Call {
             let ssrc = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
             let samples: Vec<i16> = buf[12..n].iter().map(|&u| ulaw_to_linear(u)).collect();
             let samples = self.audio.take(ssrc, seq, samples);
+            if let Some(v) = self.voice.as_mut() {
+                v.heard.extend_from_slice(&samples);
+                continue;
+            }
             let bytes = self.modem.receive(&samples);
             self.received.extend(bytes);
         }
@@ -965,7 +1014,37 @@ impl Call {
                 self.next_frame = now;
             }
             self.next_frame += Duration::from_millis(20);
-            let samples = self.modem.generate(160);
+            let event = self
+                .voice
+                .as_mut()
+                .and_then(|v| v.events.pop_front().map(|e| (e, v.event_pt)));
+            if let Some((Some(e), Some(pt))) = event {
+                // a keypad tone event (RFC 4733): the same time stamp for the whole tone
+                let v = self.voice.as_mut().expect("voice call");
+                if e.frame == 1 && !e.end {
+                    v.event_stamp = self.stamp;
+                }
+                let mut pkt = Vec::with_capacity(16);
+                pkt.push(0x80);
+                pkt.push(if e.frame == 1 && !e.end { 0x80 | pt } else { pt });
+                pkt.extend_from_slice(&self.seq.to_be_bytes());
+                pkt.extend_from_slice(&v.event_stamp.to_be_bytes());
+                pkt.extend_from_slice(&self.ssrc.to_be_bytes());
+                pkt.push(e.code);
+                pkt.push(if e.end { 0x80 | 10 } else { 10 });
+                pkt.extend_from_slice(&(e.frame * 160).to_be_bytes());
+                // (the end is sent three times: a lost one would leave the tone on)
+                self.seq = self.seq.wrapping_add(1);
+                self.stamp = self.stamp.wrapping_add(160);
+                if let Some(to) = self.remote_rtp {
+                    let _ = self.rtp.send_to(&pkt, to);
+                }
+                continue;
+            }
+            let samples = match self.voice.as_mut() {
+                Some(v) => (0..160).map(|_| v.out.pop_front().unwrap_or(0)).collect(),
+                None => self.modem.generate(160),
+            };
             let mut pkt = Vec::with_capacity(172);
             pkt.extend_from_slice(&[0x80, 0]);
             pkt.extend_from_slice(&self.seq.to_be_bytes());
@@ -977,6 +1056,9 @@ impl Call {
             if let Some(to) = self.remote_rtp {
                 let _ = self.rtp.send_to(&pkt, to);
             }
+        }
+        if self.voice.is_some() {
+            return Ok(None);
         }
         for e in self.modem.take_events() {
             match e {
@@ -1026,7 +1108,8 @@ impl Call {
                     }
                 }
                 let port = self.rtp.local_addr().map(|a| a.port()).unwrap_or(0);
-                let sdp = build_sdp(&self.public.0, port, 0, false, 3);
+                let _ = port;
+                let sdp = self.sdp(3);
                 let contact = self.invite.contact.clone().unwrap_or_default();
                 let ok = build_response(
                     m,
@@ -1082,11 +1165,22 @@ impl Call {
                 self.routes = m.header_all("record-route").into_iter().rev().collect();
                 if let Some(sdp) = parse_sdp(&m.body) {
                     self.remote_rtp = format!("{}:{}", sdp.addr, sdp.port).parse().ok();
+                    if let Some(v) = self.voice.as_mut() {
+                        v.event_pt = sdp.event_pt.filter(|pt| sdp.payloads.contains(pt));
+                        self.notes.push(match v.event_pt {
+                            Some(pt) => format!("keypad tones go as events (RFC 4733, payload {pt})"),
+                            None => "keypad tones go in the audio (the far end takes no tone events)".into(),
+                        });
+                    }
                 }
                 self.send_ack(m, true);
                 self.state = CallState::Up;
                 self.next_frame = Instant::now();
-                self.notes.push("answered; modems training".into());
+                self.notes.push(if self.voice.is_some() {
+                    "answered".into()
+                } else {
+                    "answered; modems training".into()
+                });
                 Ok(())
             }
             401 | 407 if !self.authorized => {
@@ -1101,7 +1195,8 @@ impl Call {
                 let user = self.cfg.user.trim().to_string();
                 self.invite.contact = Some(format!("<sip:{user}@{}:{}>", self.public.0, self.public.1));
                 let rtp_port = self.rtp.local_addr().map(|a| a.port()).unwrap_or(0);
-                self.invite.body = build_sdp(&self.public.0, rtp_port, 0, false, 2);
+                let _ = rtp_port;
+                self.invite.body = self.sdp(2);
                 self.branch = new_branch();
                 self.send_invite();
                 Ok(())
@@ -1126,7 +1221,143 @@ impl Call {
     }
 }
 
-/// A G.711 u-law byte to a 16-bit sample.
+// ------------------------------------------------------------------------- voice calls
+
+/// A plain voice call, for remote voice telemetry: no modem, the far end's audio is kept, and
+/// keypad tones (DTMF, in the audio) can be sent. Drive it by calling `poll` every few ms.
+pub struct VoiceCall {
+    call: Call,
+}
+
+/// Where a voice call is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VoiceState {
+    Calling,
+    Answered,
+}
+
+impl VoiceCall {
+    /// Place the call; it rings until answered, refused or `timeout`.
+    pub fn dial(cfg: &SipConfig, number: &str, timeout: Duration) -> Result<VoiceCall, String> {
+        let call = Call::place(cfg, number, Speed::Auto, timeout, true)?;
+        Ok(VoiceCall { call })
+    }
+    /// Handle SIP and audio. `Err` (NO CARRIER, BUSY) means the call is over.
+    pub fn poll(&mut self) -> Result<VoiceState, String> {
+        self.call.poll()?;
+        Ok(if self.call.state == CallState::Up {
+            VoiceState::Answered
+        } else {
+            VoiceState::Calling
+        })
+    }
+    /// Send keypad tones (0-9, *, #, A-D), each 120 ms with 120 ms of quiet after it: as
+    /// events (RFC 4733) when the far end took them, else in the audio.
+    pub fn key(&mut self, keys: &str) {
+        if let Some(v) = self.call.voice.as_mut() {
+            for k in keys.chars() {
+                match (v.event_pt, event_code(k)) {
+                    (Some(_), Some(code)) => {
+                        for frame in 1..=6 {
+                            v.events.push_back(Some(ToneEvent {
+                                code,
+                                frame,
+                                end: false,
+                            }));
+                        }
+                        for _ in 0..3 {
+                            v.events.push_back(Some(ToneEvent {
+                                code,
+                                frame: 6,
+                                end: true,
+                            }));
+                        }
+                        // 120 ms of quiet after it, less the three end packets' 60 ms
+                        for _ in 0..3 {
+                            v.events.push_back(None);
+                        }
+                    }
+                    _ => {
+                        v.out.extend(dtmf(k, 120));
+                        v.out.extend(std::iter::repeat_n(0i16, 8 * 120));
+                    }
+                }
+            }
+        }
+    }
+    /// True while keypad tones are still going out.
+    pub fn keying(&self) -> bool {
+        self.call
+            .voice
+            .as_ref()
+            .is_some_and(|v| !v.out.is_empty() || !v.events.is_empty())
+    }
+    /// How keypad tones are sent: true for events (RFC 4733), false in the audio.
+    pub fn tones_as_events(&self) -> bool {
+        self.call.voice.as_ref().is_some_and(|v| v.event_pt.is_some())
+    }
+    /// What the far end said since the last call (8000 samples a second).
+    pub fn take_heard(&mut self) -> Vec<i16> {
+        self.call
+            .voice
+            .as_mut()
+            .map(|v| std::mem::take(&mut v.heard))
+            .unwrap_or_default()
+    }
+    /// Call progress for the log.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.call.notes)
+    }
+    /// Hang up; returns the last notes.
+    pub fn hang_up(mut self) -> Vec<String> {
+        self.call.end();
+        std::mem::take(&mut self.call.notes)
+    }
+}
+
+/// A key's event code (RFC 4733): 0-9, * 10, # 11, A-D 12-15.
+fn event_code(key: char) -> Option<u8> {
+    match key.to_ascii_uppercase() {
+        d @ '0'..='9' => Some(d as u8 - b'0'),
+        '*' => Some(10),
+        '#' => Some(11),
+        l @ 'A'..='D' => Some(l as u8 - b'A' + 12),
+        _ => None,
+    }
+}
+
+/// One keypad tone: the key's two frequencies for `ms` milliseconds, 8000 samples a second.
+/// Unknown keys give silence.
+pub fn dtmf(key: char, ms: usize) -> Vec<i16> {
+    let (row, col) = match key.to_ascii_uppercase() {
+        '1' => (697.0, 1209.0),
+        '2' => (697.0, 1336.0),
+        '3' => (697.0, 1477.0),
+        'A' => (697.0, 1633.0),
+        '4' => (770.0, 1209.0),
+        '5' => (770.0, 1336.0),
+        '6' => (770.0, 1477.0),
+        'B' => (770.0, 1633.0),
+        '7' => (852.0, 1209.0),
+        '8' => (852.0, 1336.0),
+        '9' => (852.0, 1477.0),
+        'C' => (852.0, 1633.0),
+        '*' => (941.0, 1209.0),
+        '0' => (941.0, 1336.0),
+        '#' => (941.0, 1477.0),
+        'D' => (941.0, 1633.0),
+        _ => return vec![0; 8 * ms],
+    };
+    let tau = std::f64::consts::TAU;
+    (0..8 * ms)
+        .map(|i| {
+            let t = i as f64 / softmodem::RATE;
+            // about -9 dBm0 for each tone; the high tone a little louder ("twist"), as phones send
+            (6500.0 * (tau * row * t).sin() + 8000.0 * (tau * col * t).sin()) as i16
+        })
+        .collect()
+}
+
 /// Ask the server whether it knows the account, without placing a call: a REGISTER that names
 /// no contact only asks (RFC 3261, 10.2.3), so nothing changes on the server.
 pub fn check_account(cfg: &SipConfig) -> Result<String, String> {
@@ -1385,6 +1616,16 @@ mod tests {
         drop(m);
         let (reg, _) = get("REGISTER");
         assert_eq!(reg.header("expires"), Some("0"));
+    }
+
+    #[test]
+    fn keypad_event_codes() {
+        let codes: Vec<_> = "059*#Ad".chars().map(event_code).collect();
+        assert_eq!(codes, [0, 5, 9, 10, 11, 12, 15].map(Some).to_vec());
+        assert_eq!(event_code('x'), None);
+        let sdp = String::from_utf8(msg::build_voice_sdp("10.0.0.1", 4000, 1)).unwrap();
+        assert!(sdp.contains("RTP/AVP 0 101"));
+        assert!(sdp.contains("telephone-event/8000"));
     }
 
     #[test]

@@ -706,13 +706,16 @@ const RECEIVER: [u8; 553] = [
 
 /// Where a 168-byte-header file (a voice file) lands, read from its header by the firmware's
 /// rules for the download command (A3, routine A6AF, the same in 05.04.04 and 05.09.00).
-/// Series 5 phones keep their spoken prompts in a voice EPROM (27C010) that no download can
-/// write: every destination A6AF knows is in the battery RAM (physical 30000-3FFFF). So a voice
-/// file for these phones can only be a file that names its own place in that RAM:
+/// Series 5 phones keep their standard prompts in a voice EPROM (27C010) that no download can
+/// write: every destination A6AF knows is in the battery RAM (physical 30000-3FFFF). Two forms
+/// name their own place in that RAM:
 /// - header byte 2 = 3 and byte 1 not 20h, 30h or 35h: bytes 0-1 are the address in the
 ///   battery RAM's 64 KB and bytes 4-5 the length (the event log upload, command 25, comes back
 ///   in this form: D000, bank 3, 1000h);
-/// - header byte 2 = 0 and byte 1 >= 80h: battery RAM 6048, length = bytes 4-5 - 168.
+/// - header byte 2 = 0 and byte 1 >= 80h: battery RAM 6048, length = bytes 4-5 - 168. This is
+///   PNM's voice branding file: 6048 holds the table of the prompts the phone plays from its
+///   battery RAM (78h and up), and the phone plays prompt 78h, the branding message, before
+///   calls whose option says so (see `voice::branding_file`).
 ///
 /// Anything else is a rate, speed dial, priority parsing, options or program file, or is
 /// refused (1B).
@@ -728,6 +731,8 @@ pub struct MemoryFileInfo {
     pub problems: Vec<String>,
     /// What it would overwrite that the phone uses.
     pub warnings: Vec<String>,
+    /// For a voice branding file (the 6048 form): the branding message it sets up.
+    pub branding: Option<crate::voice::Branding>,
 }
 
 impl MemoryFileInfo {
@@ -741,6 +746,16 @@ impl MemoryFileInfo {
     }
 
     pub fn summary(&self) -> String {
+        if let Some(b) = &self.branding {
+            return format!(
+                "a voice branding file: {} bytes for the phone's battery RAM at {:05X}-{:05X}, with a branding \
+                 message of {:.1} s (prompt 78h)",
+                self.len,
+                self.physical,
+                self.physical + self.len.max(1) as u32 - 1,
+                b.seconds()
+            );
+        }
         format!(
             "{} bytes for the phone's battery RAM at {:05X}-{:05X} (address {:04X} in its 64 KB{})",
             self.len,
@@ -765,7 +780,11 @@ const BATTERY_RAM_AREAS: &[(u32, u32, &str)] = &[
         0x36000,
         "the rates (from 32000; how far depends on the rate file)",
     ),
-    (0x36048, 0x360C8, "values the phone keeps at 6048"),
+    (
+        0x36048,
+        0x360C8,
+        "the voice branding table (the prompts it plays from this memory, 78h and up)",
+    ),
     (0x38000, 0x39000, "the program loader's area"),
     (0x3D000, 0x3E000, "the event log"),
 ];
@@ -774,9 +793,9 @@ const BATTERY_RAM_AREAS: &[(u32, u32, &str)] = &[
 pub fn memory_file_info(file: &[u8]) -> Result<MemoryFileInfo, String> {
     if file.starts_with(b"RIFF") {
         return Err(
-            "this is a sound recording (WAV). A Series 5 phone speaks from its voice EPROM (a 27C010 chip), \
-             which no download can change: to give it new prompts, make a voice ROM from recordings (ELCOMPILER's \
-             Voice ROM tab does this) and fit the chip in the phone"
+            "this is a sound recording (WAV): make a voice branding file from it first (the button below, or \
+             --make-branding). The phone's standard prompts are on its voice EPROM (a 27C010 chip), which no \
+             download changes"
                 .into(),
         );
     }
@@ -819,9 +838,31 @@ pub fn memory_file_info(file: &[u8]) -> Result<MemoryFileInfo, String> {
             ))
         }
     };
-    let body_len = unpack_body(&file[SPEED_BODY_START..]).len();
+    let body = unpack_body(&file[SPEED_BODY_START..]);
+    let body_len = body.len();
     let mut problems = Vec::new();
     let mut warnings = Vec::new();
+    let branding = if physical == crate::voice::BRAND_AT {
+        crate::voice::branding_in(&body)
+    } else {
+        None
+    };
+    if let Some(b) = &branding {
+        if !b.in_file {
+            warnings.push(format!(
+                "its branding message (prompt 78h) points outside the file, to {:05X}-{:05X}: the phone would \
+                 play whatever is there",
+                b.start,
+                b.end().saturating_sub(1)
+            ));
+        } else if b.end() > crate::voice::BRAND_SAFE_END {
+            warnings.push(format!(
+                "its branding message runs past {:05X}: a program download spoils its end, and the phone then \
+                 stops playing it until it is sent again",
+                crate::voice::BRAND_SAFE_END
+            ));
+        }
+    }
     if len == 0 {
         problems.push("its header gives a length of 0".into());
     }
@@ -843,7 +884,8 @@ pub fn memory_file_info(file: &[u8]) -> Result<MemoryFileInfo, String> {
         ));
     }
     for (from, to, what) in BATTERY_RAM_AREAS {
-        if physical < *to && end > *from {
+        // a branding file is meant for the branding table
+        if physical < *to && end > *from && !(branding.is_some() && *from == crate::voice::BRAND_AT) {
             warnings.push(format!("it overwrites {what} ({from:05X}-{:05X})", to - 1));
         }
     }
@@ -853,6 +895,7 @@ pub fn memory_file_info(file: &[u8]) -> Result<MemoryFileInfo, String> {
         body_len,
         problems,
         warnings,
+        branding,
     })
 }
 

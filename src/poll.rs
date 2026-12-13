@@ -114,6 +114,7 @@ impl App {
         let mut go = false;
         let mut cancel = false;
         let mut send_raw = None;
+        let mut telemetry: Option<&'static crate::telemetry::Action> = None;
         let mut done = false;
         let mut modem = false;
         let mut apply_macro = None;
@@ -252,6 +253,30 @@ impl App {
                             .clicked()
                         {
                             send_raw = code;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let id = egui::Id::new("telemetry_pick");
+                        let mut pick: usize = ui.data_mut(|d| *d.get_temp_mut_or(id, 0usize));
+                        let acts = crate::telemetry::ACTIONS;
+                        pick = pick.min(acts.len() - 1);
+                        ui.label("Voice:")
+                            .on_hover_text("Remote voice telemetry: a voice call through the built-in SIP modem. The program keys the phone's bypass code and a register with keypad tones, and records what the phone says (saved with the call logs).");
+                        egui::ComboBox::from_id_salt("telemetry")
+                            .width(150.0)
+                            .selected_text(acts[pick].name)
+                            .show_ui(ui, |ui| {
+                                for (i, a) in acts.iter().enumerate() {
+                                    ui.selectable_value(&mut pick, i, a.name).on_hover_text(a.what);
+                                }
+                            });
+                        ui.data_mut(|d| d.insert_temp(id, pick));
+                        if ui
+                            .add_enabled(ani.is_some() && !busy, egui::Button::new("Call"))
+                            .on_hover_text(acts[pick].what)
+                            .clicked()
+                        {
+                            telemetry = Some(&acts[pick]);
                         }
                     });
                     ui.horizontal(|ui| {
@@ -403,6 +428,19 @@ impl App {
         }
         if let (Some(code), Some(a)) = (send_raw, self.dial.ani.clone()) {
             self.queue_call(&a, vec![], Some(code), &format!("command {code:02X}"));
+        }
+        if let (Some(act), Some(a)) = (telemetry, self.dial.ani.clone()) {
+            let refusal = self
+                .db
+                .phone(&a)
+                .and_then(|p| crate::telemetry::refusal(&self.db.call_setup(p), &p.bypass));
+            match refusal {
+                Some(why) => self.message(why),
+                None => {
+                    self.dial.result = None;
+                    self.queue_call(&a, vec![crate::telemetry::command(act)], None, "Voice Telemetry");
+                }
+            }
         }
         if cancel {
             self.cancel_calls();

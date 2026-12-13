@@ -177,7 +177,7 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut f.binary_path)
                             .desired_width(300.0)
-                            .hint_text("C:\\...\\517299.R94"),
+                            .hint_text("C:\\...\\555123.R94"),
                     );
                 });
                 let p = f.binary_path.trim();
@@ -241,9 +241,10 @@ impl App {
                     );
                 });
                 let red = egui::Color32::from_rgb(170, 0, 0);
+                let mut made: Option<String> = None;
                 let p = f.binary_path.trim();
                 if p.is_empty() {
-                    ui.small("Without a file attached, \"Download Voice\" sends nothing. A voice chip image (.BIN) can be attached too, to list and hear its prompts.");
+                    ui.small("Without a file attached, \"Download Voice\" sends nothing. Attach a PNM voice file, a recording (.wav) to make a branding message from, or a voice chip image (.BIN) to list and hear its prompts.");
                 } else {
                     let rom = std::fs::read(p)
                         .ok()
@@ -288,12 +289,43 @@ impl App {
                                 });
                             ui.small("Page 1 is what the phone says; page 2 is what it says with its second-language option on. To change the prompts, build a new image from recordings (ELCOMPILER's Voice ROM tab), write it to a 27C010 and fit it in the phone.");
                         }
+                        Ok(bytes) if bytes.starts_with(b"RIFF") => match crate::voice::read_wav(&bytes) {
+                            Ok((x, rate)) => {
+                                ui.small(format!(
+                                        "A recording ({:.1} s). The phone can't play a recording as it is: make a voice branding file from it, which \"Download Voice\" then sends.",
+                                        x.len() as f64 / rate as f64
+                                    ));
+                                let (out, _) = crate::voice::branding_paths(std::path::Path::new(p));
+                                if ui
+                                        .button("Make a branding file from this recording")
+                                        .on_hover_text(format!(
+                                            "Writes {} and a preview WAV of how the phone will sound, and attaches the branding file here",
+                                            out.display()
+                                        ))
+                                        .clicked()
+                                    {
+                                        match crate::voice::save_branding(std::path::Path::new(p)) {
+                                            Ok((file, line)) => {
+                                                *voice_msg = line;
+                                                made = Some(file.display().to_string());
+                                            }
+                                            Err(e) => *voice_msg = format!("Couldn't make it: {e}"),
+                                        }
+                                    }
+                            }
+                            Err(e) => {
+                                ui.colored_label(red, format!("Can't read this recording: {e}"));
+                            }
+                        },
                         Ok(bytes) => match crate::link::memory_file_info(&bytes) {
                             Ok(i) => {
                                 ui.small(format!(
                                     "\"Download Voice\" sends it as PNM does (a 109-byte header, then the body in blocks): {}.",
                                     i.summary()
                                 ));
+                                if i.branding.is_some() {
+                                    ui.small("The phone plays the branding message before 0+ calls, never coin calls, by how far the call goes (from its rate file): option switch 168 for local numbers, 169 for IntraLATA (local toll), 170 for InterLATA (in-state long distance), 171 for interstate, international and 800. After sending it, use Dial Payphone > Voice: Turn Branding On (it sets switch 170 over a voice call through the SIP modem), and Play Branding Message to hear it (register 968; register 971 erases it). If its sound changes (a program download over a long message), the phone stops playing it.");
+                                }
                                 if i.problems.is_empty() {
                                     ui.colored_label(
                                         egui::Color32::from_rgb(0, 110, 0),
@@ -318,7 +350,13 @@ impl App {
                         }
                     }
                 }
-                ui.small("A Series 5 phone speaks from its voice EPROM (a 27C010 chip, 128 KB of recorded prompts), and its download command can only write its battery RAM: no download changes what it says. New prompts mean a new chip (ELCOMPILER's Voice ROM tab builds one from recordings). A PNM voice file goes where its own header says; the rows below are notes only.");
+                if let Some(path) = made {
+                    f.binary_path = path;
+                }
+                if !voice_msg.is_empty() && !f.binary_path.to_lowercase().ends_with(".bin") {
+                    ui.small(voice_msg.as_str());
+                }
+                ui.small("A Series 5 phone speaks its standard prompts from its voice EPROM (a 27C010 chip), which no download changes; new standard prompts mean a new chip (ELCOMPILER's Voice ROM tab builds one). Voice branding is different: the owner's short message lives in the phone's battery RAM, and a PNM voice file sets it. A PNM voice file goes where its own header says; the rows below are notes only.");
             }
             if f.kind == "Program" {
                 ui.horizontal(|ui| {

@@ -48,6 +48,11 @@ It is not made, endorsed or supported by Elcotel or QuorTech Solutions. "Elcotel
 - **Not working yet**: ~~Download Priority Parsing~~, ~~Download Registers & Options~~,
   ~~Download Messages~~ and ~~Download Rep/Cards~~. The phone's format for these files isn't
   known, so nothing is sent; the program shows them crossed out wherever commands are picked.
+- **Voice branding**: make the owner's spoken message from a recording and send it; the phone
+  plays it before the 0+ calls its options choose (see "Voice branding"). Turn it
+  on or off, hear the setting, play or erase the message by remote voice telemetry: a voice call
+  where the app keys the registers and records what the phone says (see "Remote voice
+  telemetry").
 - **Calls home**: the modem can wait for phones that call in on an alarm, answer them, find the
   phone by its station id and save its alarms, cashbox and call counts. The built-in SIP modem
   waits too, registered with the SIP provider. Set Call Home tells a phone the number to call and
@@ -499,23 +504,24 @@ Any other header is answered `1B`. 05.04.04 and 05.09.00 have the same parser.
 
 ### Downloading voice files
 
-A Series 5 phone speaks from its voice EPROM: a 27C010 chip (128 KB) of one-bit CVSD prompts in
-two pages, read through port A3. Every place the download command can write is in the battery
-RAM (physical 30000-3FFFF, 64 KB), so no download changes what the phone says, in either
-firmware. New prompts mean a new chip; ELCOMPILER's Voice ROM tab builds one from recordings.
+A Series 5 phone speaks its standard prompts from its voice EPROM: a 27C010 chip (128 KB) of
+one-bit CVSD prompts in two pages, read through port A3. No download changes those; new
+standard prompts mean a new chip (ELCOMPILER's Voice ROM tab builds one from recordings). What a
+download can change is **voice branding**: the owner's own short message, kept in the battery
+RAM (see "Voice branding" below). That is what PNM's voice files are for.
 
 PNM sends a voice file exactly like a speed dial file (fn1F5C and fn1DBC with the voice type):
 `A3`, the first 109 bytes of its 168-byte header with byte 16 zeroed, then the packed body from
-byte 168 in blocks, with no store afterwards. Whatever a PNM voice file holds, the phone can only
-take it as one of the header forms above, and the only ones left for it are the two that carry
-their own place: byte 2 = 3 (bytes 0-1 the address) or byte 2 = 0 with byte 1 >= 80h (6048).
-The phone's own upload of its event log (command `25`) comes back in the first form: `00 D0 03`,
-length `00 10`.
+byte 168 in blocks, with no store afterwards. The phone takes it as one of the two header forms
+that carry their own place: byte 2 = 3 (bytes 0-1 the address) or byte 2 = 0 with byte 1 >= 80h
+(battery RAM 6048, the branding table). The phone's own upload of its event log (command `25`)
+comes back in the first form: `00 D0 03`, length `00 10`.
 
 "Download Voice" sends the file attached to the phone's voice file (Configuration > Voice Files)
 this way, after the same checks the phone makes. It isn't sent when:
 
-- it is a sound recording (WAV) or a chip image (64 or 128 KB): those belong on the chip;
+- it is a sound recording (WAV) or a chip image (64 or 128 KB). A recording can be made into a
+  branding file first (the Voice Files window has a button for it);
 - it is a rate, speed dial, priority parsing, options or program file, or a header the phone
   refuses;
 - its unpacked body is longer or shorter than its header says (the phone would refuse the end,
@@ -525,6 +531,141 @@ this way, after the same checks the phone makes. It isn't sent when:
 The Voice Files window also says what the file would overwrite (speed dials, options, rates, the
 event log...). In the emulator, a 4 KB file with the header `00 D0 03 00 00 10` went in as four
 blocks, and the phone's next event log upload carried its bytes.
+
+### Voice branding
+
+Voice branding is the payphone owner's short spoken message, such as their company name. The
+phone plays it before the calls the owner chooses, 0+ (operator-assisted) calls, by distance. It
+was worked out from the firmware and tested in the emulator. It works the same in 05.04.04 and
+05.09.00.
+
+**Where it lives.** The firmware's prompt routine (6390-6449) plays prompts below 78h from the
+voice chip. Prompts 78h and up come from the battery RAM:
+
+- **Prompt table:** each prompt has a 4-byte entry (start, length, little-endian) in a table at
+  36048. The table starts with prompt 78h, and 7Ah's entry is skipped.
+- **Sound:** the routine reads the sound by DMA from 30000 + start.
+- **Prompt 7Ah:** a fixed 4 KB clip at 38D00, outside the table.
+- **Prompt 78h:** the branding message.
+- **Prompt 79h:** the phone keeps it and checksums it, but nothing in either firmware plays it.
+
+**How it gets there.** A PNM voice file is written exactly to 36048: header byte 2 = 0, byte 1 =
+80h (bytes 0-1 are 8000h, the place in PNM's own numbering), and bytes 4-5 give the length with
+the header. When the file is in, the phone does two things (AAEA):
+
+- **It moves the two start addresses from PNM's numbering to its own.** Each byte changes on its
+  own, with no carry between them:
+  - prompt 78h: low byte + 48h, high byte − 20h;
+  - prompt 79h: low byte − 38h, high byte − 20h.
+
+  For example, 60C8 in the file became 4010 on the phone.
+- **It keeps a checksum of each prompt's sound** at B0C4 and B0C6.
+
+The body starts with the 80h-byte table, whose last four bytes (360C4-360C7) are where those
+checksums go. After it, the sound runs up to the event log at 3D000, about 11.8 s at most.
+Beyond 38000 a program download overwrites the end, because that's where the loader works.
+
+**When it plays.** Only before 0+ calls; coin calls (local and 1+) never play it. The phone looks
+up the call's class (EDF8) and the class's bit in option byte C248. The class is the rate
+category of the number's price band in the phone's rate file (routine 85BB compares the band with
+limits at F39C, made from the rate file's band counts per category), so it follows how far the
+call goes:
+
+| Bit | Option switch | Class | 0+ calls to |
+|---|---|---|---|
+| 4 | 168 | 1 | local numbers (category 1) |
+| 5 | 169 | 2 | IntraLATA, local toll (category 2) |
+| 6 | 170 | 3 | InterLATA, in-state long distance (category 3) |
+| 7 | 171 | 5, 6, 7 | interstate (5), Canada, the Caribbean and 800 (6), category 5 (7) |
+
+Checked on the emulated 05.09.00 board with a real rate file, a branding file made by this app and
+one switch on at a time: with only 168 on, a 0+ call to a band 1 (local) exchange played it and
+0+ calls to band 2 and band 3 exchanges didn't; with only 169 on, only the band 2 call did. 1+
+calls to the same numbers were classes 1 and 2 but played nothing. Other area codes in the same
+state were class 3, Canada and 1-800 class 6. Without a rate file every rated call is class 5.
+
+If the bit is on, the phone plays prompt 78h, but only while its sound still matches the
+checksum (5663). Otherwise it is skipped quietly. These bits also change other handling of those
+calls (they are read in several places), and the low half of C248 has other per-class duties. So
+the app never writes C248 itself: it flips switch 170 the way a person would, over remote voice
+telemetry (see "Remote voice telemetry" below), which changes that one bit only.
+
+Two telemetry registers act on the message:
+
+- **Register 968** plays it again and again for a test (5D1E).
+- **Register 971** erases the table: entries 78h and 79h become FFFF.
+
+**Tried in the emulator** (05.09.00):
+
+- A branding file made by this app went in. The phone's table then held prompt 78h at 360C8,
+  3,113 bytes, exactly as intended.
+- A 0+ call with switch 170 on played prompt 78h for 1.3 s, read from battery RAM 36124-36CDC.
+- With the switch off, the same call asked for coins instead.
+- A local coin call never played it.
+- Over remote voice telemetry, register 968 played it to the caller.
+
+**Making one.** In Configuration > Voice Files, attach a recording (a `.wav` file) and click
+**Make a branding file from this recording**. `--make-branding RECORDING.wav` does the same from
+the command line. The app:
+
+- mixes the recording to one channel, trims its quiet ends and makes it as loud as it can
+  without clipping;
+- resamples it to 19,200 a second and codes it as the phone's CVSD codec plays it;
+- writes `<name> branding.V94` beside the recording, with the start addresses already adjusted
+  for the phone's change, and attaches it;
+- also writes `<name> branding preview.wav`, which is how the phone will sound.
+
+Send it with **Download Voice**. The window and the call log say how long the message is, and
+warn when it points outside the file or runs past 38000. Then turn it on with **Turn Branding
+On** (below), and check it with **Play Branding Message**.
+
+### Remote voice telemetry
+
+When a call to the payphone gets no modem answer, the phone's modem gives up after about 30 s
+and the phone waits for keys (routine 9D40, option 104, on in the factory settings). The app
+sends its keys as tone events (RFC 4733) when the SIP provider takes them, else as tones in the
+audio. A person
+keys `#` and the owner bypass code (register 400), then a register number. The phone reads the
+register's number back and says its value. Right after an on/off register, `**` (or `*`, any
+digit and `*`) **flips** it: on the emulated board `*1*` twice left switch 170 off again, and
+`*0*` turned it off.
+
+The app makes such calls with the built-in SIP modem: **Voice:** in Dial Payphone, pick an
+action and click **Call**. It dials, waits for the phone's modem tones to stop, keys the tones
+itself (in the audio, 120 ms each), listens, and saves everything the phone said as a WAV file
+with the call logs.
+
+| Action | Keys | What it does |
+|---|---|---|
+| Hear Branding Setting | 104, 170 | Tells whether switch 170 is on. Changes nothing. |
+| Turn Branding On / Off | 104, 170, `**`, 170 (and `**`, 170 again if needed) | Sets switch 170 and checks it. |
+| Play Branding Message | 968 | The phone plays the branding message; the recording keeps it. |
+| Erase Branding Message | 971 | The phone forgets the message. |
+
+The phone only says its values, so the app tells on from off by ear. The phone ends an answer
+with the value word (prompt 2Fh for on and 30h for off on the emulated board). Option 104 must
+be on for the call to work at all, so its answer gives the sound of "on". The app compares
+loudness and zero-crossings, 20 ms at a time, allowing a shift of up to 0.2 s.
+
+To set the switch, the app flips it once and compares the word before and after with "on".
+Whichever is closer is on. If that's not the state wanted, it flips it back. If the two can't be
+told apart, it flips it back and says so. Hear Branding Setting has only the one comparison, so
+it says "probably".
+
+**Tried in the emulator** (05.09.00, five calls in a row through SIP, `--telemetry`):
+
+- Off → Turn Branding On → C248 40.
+- Turn Branding On again → left on (flipped and flipped back).
+- Hear → on.
+- Turn Branding Off → 00.
+- Hear → off.
+
+The same word matched at 0.97-0.99; "on" against "off" at 0.84-0.85. On a real line the numbers
+will differ, which is why setting it doesn't rely on a fixed threshold.
+
+Not tried on a real phone yet. The phone may take a few rings to answer (register 408), so the
+call waits up to 90 s. On the emulated board, a call placed a few seconds after the last one
+went unanswered; half a minute later was fine.
 
 ### Voice chip images
 
@@ -695,8 +836,9 @@ This program reads the phone's version first, sends the program last and ends th
 - Which bits of port 60 hold the phone's line. Elcotel's program leaves the port at `A1` when idle.
 - What header byte 16 of a program file selects (the checks at A79C), and what latch bit 5 maps
   for the page checks of programs for 05.02.03 and later.
-- What Elcotel's own voice files hold, and which address their headers name: no real one has been
-  seen. The app sends any that the phone's parser takes (see "Downloading voice files").
+- What Elcotel's own voice files hold beyond the branding form the firmware reads (see "Voice
+  branding"): no real one has been seen. The app sends any that the phone's parser takes (see
+  "Downloading voice files"). Branding hasn't been tried on a real phone yet.
 - The phone's prompt language option (CA4B: second-language prompts from the voice ROM's second
   page) can't be changed remotely without an options file.
 - The file formats for priority parsing, messages, rep/cards and registers & options, so those
@@ -714,7 +856,16 @@ payphone-manager --answer <COMx | host:port | sip> [what...] # wait for one phon
 payphone-manager --test-sip                 # log in to the SIP server without a call
 payphone-manager --program-info FILE.V94... # check program files the way the phone will
 payphone-manager --voice-rom FILE.BIN [save] # list a voice chip image's prompts; save them as WAV
+payphone-manager --make-branding REC.wav    # make a voice branding file (and a preview WAV) from a recording
+payphone-manager --telemetry <number> <bypass code> <hear|on|off|play|erase> [recording.wav]
+                                            # a remote voice telemetry call through the SIP modem
+payphone-manager --telemetry-phone <phone number> <hear|on|off|play|erase> [recording.wav]
 ```
+
+`--telemetry` makes one remote voice telemetry call (see "Remote voice telemetry") with the SIP
+account from Modem Settings, or `SIP_ACCOUNT=<server[:port]>,<user>,<password>`.
+`--telemetry-phone` calls a phone saved in the program, with its saved dial string and bypass
+code, which is never printed.
 
 `--call-phone` calls a phone saved in the program, with its saved ID, password and the modem
 settings, and redials as they say. `--call` makes one call to any phone. Both work without the
@@ -733,7 +884,7 @@ What they read is printed, not saved in the database. `what` can be any of:
 | `rates:FILE.R94` | download a rate file |
 | `speed:FILE.S94` or `speed:20=5551234,21=*12#` | download speed dials and store them |
 | `program:FILE.V94` | download a program (firmware update) file; it is checked first, and a file with the stand-in layout goes in checked pieces |
-| `voice:FILE` | download a voice file; it is checked first (see "Downloading voice files") |
+| `voice:FILE` | download a voice file, such as a branding file; it is checked first (see "Downloading voice files") |
 | `callhome:5551234` or `callhome:5551234:3,4,18` | set the number the phone calls home to and the alarms that make it call (see "Calling home") |
 
 With `--call-phone`, `rates`, `speed`, `program` and `voice` alone send the files assigned to the phone.
@@ -765,8 +916,9 @@ Every logon sets the phone's clock, as PNM does; `NOCLOCK=1` turns that off.
 | `src/config.rs` | configuration files, modem settings, macros, global changes, purge |
 | `src/calls.rs` | turning commands into phone operations, the call queue, saving results |
 | `src/link.rs` | the PNM session: serial/TCP/SIP connections, dialing, framing, decoding |
-| `src/voice.rs` | voice chip images: the prompt index, the CVSD decoder and WAV files |
-| `src/sip/` | the built-in SIP modem: AT commands, SIP calls (digest login, RTP G.711 u-law), Bell 212A/103 software modem |
+| `src/voice.rs` | voice chip images (the prompt index, the CVSD decoder, WAV files) and voice branding files (the CVSD encoder, the branding table) |
+| `src/telemetry.rs` | remote voice telemetry calls: keying registers, listening, telling on from off |
+| `src/sip/` | the built-in SIP modem: AT commands, SIP calls (digest login, RTP G.711 u-law), Bell 212A/103 software modem, plain voice calls with keypad tones |
 | `phone/receiver.asm` | the Z180 source of the receiver sent ahead of a program; `link.rs` holds its bytes |
 
 ## Tests
@@ -794,6 +946,10 @@ The tests cover:
 - where a voice file goes by its header, which ones aren't sent, and how one is sent;
 - reading a voice chip image's prompts (and a smaller dump's repeat), and turning them into WAV
   files;
+- voice branding: the start addresses moved the way the phone moved them in the emulator, and a
+  recording made into a branding file whose coded sound plays back as the recording;
+- remote voice telemetry: the keypad tones' frequencies, telling sound from quiet, picking the
+  value word out of an answer, and telling the same word from another;
 - a program sent in pieces past damaged and lost packets, and a later call that only writes what's
   still missing;
 - characters whose stop bit was left out;
